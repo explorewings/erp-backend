@@ -20,7 +20,9 @@ import { AssignCrmDealDto } from './dto/assign-deal.dto';
 import { AddExistingCrmDealsDto } from './dto/add-existing-deals.dto';
 import { CrmBoardQueryDto, CrmDealIdsQueryDto, CrmStageDealsQueryDto } from './dto/board-query.dto';
 import { CreateCrmDealDto } from './dto/create-deal.dto';
+import { DeleteCrmDealsDto } from './dto/delete-deals.dto';
 import { MoveCrmDealDto } from './dto/move-deal.dto';
+import { TransferCrmDealDto } from './dto/transfer-deal.dto';
 import { TransferCrmDealsDto } from './dto/transfer-deals.dto';
 
 type AuthedRequest = { user: CrmUser };
@@ -109,6 +111,23 @@ export class CrmDealsController {
   @Post('deals/transfer')
   transfer(@Req() req: AuthedRequest, @Body() dto: TransferCrmDealsDto) {
     return this.deals.transferDeals(dto, req.user);
+  }
+
+  /** Move or add one deal to another pipeline, with an explicit owner policy. */
+  @Roles('superadmin', 'superuser')
+  @Post('deals/:dealId/transfer')
+  transferOne(
+    @Req() req: AuthedRequest,
+    @Param('dealId', ParseIntPipe) dealId: number,
+    @Body() dto: TransferCrmDealDto,
+  ) {
+    return this.deals.transferSingleDeal(dealId, dto, req.user);
+  }
+
+  /** Remove a chunk of deals from one visible pipeline, without deleting clients. */
+  @Post('deals/delete')
+  removeMany(@Req() req: AuthedRequest, @Body() dto: DeleteCrmDealsDto) {
+    return this.deals.removeDeals(dto, req.user);
   }
 
   /** Move a deal to another stage of its pipeline. */

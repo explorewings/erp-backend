@@ -18,6 +18,8 @@ import { CrmAssignmentService, CrmTx } from './crm-assignment.service';
 import { CrmService } from './crm.service';
 import { AssignCrmDealDto } from './dto/assign-deal.dto';
 import { CreateCrmDealDto } from './dto/create-deal.dto';
+import { DeleteCrmDealsDto } from './dto/delete-deals.dto';
+import { TransferCrmDealDto } from './dto/transfer-deal.dto';
 import { TransferCrmDealsDto } from './dto/transfer-deals.dto';
 import { isUniqueViolation } from './db-errors';
 
@@ -454,20 +456,44 @@ export class CrmDealsService {
   }
 
   /**
-   * Bulk move or copy deals into another pipeline, in one transaction.
+   * Move or add deals into another pipeline, in one transaction.
    *
    * Owners are cleared first: only a `round_robin` / `single_user` target rule
    * re-assigns the deals; `creator` / `manual` leave them unassigned
    * (2026-11-17 decision). Deals whose client already has a deal in the target
    * are skipped and reported. The client sends 1–100 deal ids per chunk.
    */
-  async transferDeals(dto: TransferCrmDealsDto, user: CrmUser) {
+  async transferSingleDeal(dealId: number, dto: TransferCrmDealDto, user: CrmUser) {
+    const result = await this.transferDeals(
+      {
+        mode: dto.mode,
+        dealIds: [dealId],
+        targetPipelineId: dto.targetPipelineId,
+        targetStageId: dto.targetStageId,
+      },
+      user,
+      true,
+    );
+    const deal = result.deals[0];
+    if (!deal) throw new NotFoundException('Deal not found.');
+    return {
+      deal,
+      ...(dto.mode === 'copy' ? { sourceDealId: dealId } : {}),
+    };
+  }
+
+  async transferDeals(
+    dto: TransferCrmDealsDto,
+    user: CrmUser,
+    single = false,
+  ) {
     const dealIds = [...new Set(dto.dealIds)];
     const rows = await this.db
       .select({ deal: crmDeals, client: dealClientColumns })
       .from(crmDeals)
       .innerJoin(clients, eq(clients.id, crmDeals.clientId))
       .where(inArray(crmDeals.id, dealIds));
+    if (single && rows.length === 0) throw new NotFoundException('Deal not found.');
 
     const sourcePipelineIds = [...new Set(rows.map(({ deal }) => deal.pipelineId))];
     if (sourcePipelineIds.length > 1) {
@@ -515,6 +541,7 @@ export class CrmDealsService {
               .orderBy(asc(crmDeals.id))
               .for('update')
           : [];
+        if (single && lockedDeals.length === 0) throw new NotFoundException('Deal not found.');
         const targetStages = await tx
           .select()
           .from(crmPipelineStages)
@@ -554,6 +581,9 @@ export class CrmDealsService {
             dealId: id,
             clientName: clientByClientId.get(clientId)?.name ?? '',
           }));
+        if (single && skippedDuplicates.length > 0) {
+          throw new ConflictException('This client is already in the target pipeline.');
+        }
         const transferable = lockedDeals.filter(({ clientId }) => !alreadyThere.has(clientId));
 
         const method = targetRow.dealAssignmentMethod;
@@ -561,28 +591,33 @@ export class CrmDealsService {
           (method === 'round_robin' || method === 'single_user') && transferable.length
             ? await this.assignment.chooseAssignees(tx, targetRow, user.id, transferable.length)
             : transferable.map(() => null);
-        const sourceFor = (owner: string | null) => (owner ? method : null);
+        const assignmentSources = owners.map((owner) => (owner ? method : null));
 
         const done: { deal: CrmDealRow; client: DealClient }[] = [];
         if (dto.mode === 'move' && transferable.length) {
           // One UPDATE per distinct owner (1 for manual/creator, one per user for
           // round robin), never one per deal: each statement is a DB round trip.
-          const idsByOwner = new Map<string | null, number[]>();
+          const idsByOwner = new Map<
+            string,
+            { owner: string | null; source: CrmDealRow['assignmentSource']; ids: number[] }
+          >();
           transferable.forEach((deal, index) => {
             const owner = owners[index] ?? null;
-            const ids = idsByOwner.get(owner);
-            if (ids) ids.push(deal.id);
-            else idsByOwner.set(owner, [deal.id]);
+            const source = assignmentSources[index] ?? null;
+            const key = `${owner ?? 'unassigned'}:${source ?? 'none'}`;
+            const group = idsByOwner.get(key);
+            if (group) group.ids.push(deal.id);
+            else idsByOwner.set(key, { owner, source, ids: [deal.id] });
           });
           const now = new Date();
-          for (const [owner, ids] of idsByOwner) {
+          for (const { owner, source, ids } of idsByOwner.values()) {
             const updated = await tx
               .update(crmDeals)
               .set({
                 pipelineId: target.id,
                 stageId: entryStage.id,
                 assignedUserId: owner,
-                assignmentSource: sourceFor(owner),
+                assignmentSource: source,
                 updatedAt: now,
               })
               .where(inArray(crmDeals.id, ids))
@@ -600,7 +635,7 @@ export class CrmDealsService {
                 stageId: entryStage.id,
                 createdBy: user.id,
                 assignedUserId: owners[index] ?? null,
-                assignmentSource: sourceFor(owners[index] ?? null),
+                assignmentSource: assignmentSources[index] ?? null,
               })),
             )
             .onConflictDoNothing()
@@ -648,11 +683,35 @@ export class CrmDealsService {
     } catch (error) {
       if (isUniqueViolation(error)) {
         throw new ConflictException(
-          'A client in this batch is already in the target pipeline. Try again.',
+          single
+            ? 'This client is already in the target pipeline.'
+            : 'A client in this batch is already in the target pipeline. Try again.',
         );
       }
       throw error;
     }
+  }
+
+  /** Deletes one chunk of deals from a visible pipeline; clients remain intact. */
+  async removeDeals(dto: DeleteCrmDealsDto, user: CrmUser) {
+    const dealIds = [...new Set(dto.dealIds)];
+    const { pipeline } = await this.pipelines.getVisiblePipeline(dto.pipelineId, user);
+    return this.db.transaction(async (tx) => {
+      const lockedPipeline = await this.assignment.lockPipeline(tx, pipeline.id);
+      const deleted = await tx
+        .delete(crmDeals)
+        .where(
+          and(
+            eq(crmDeals.pipelineId, lockedPipeline.id),
+            inArray(crmDeals.id, dealIds),
+          ),
+        )
+        .returning({ id: crmDeals.id });
+      return {
+        deletedCount: deleted.length,
+        missingCount: dealIds.length - deleted.length,
+      };
+    });
   }
 
   /** Moves a deal to another stage of the same pipeline. */
