@@ -6,6 +6,7 @@
   "scripts": {
     "build": "nest build",
     "start": "nest start",
+    "start:prod": "node dist/main.js",
     "dev": "nest start --watch",
     "start:dev": "nest start --watch",
     "seed": "tsc -p tsconfig.seed.json && node dist/scripts/seed.js",
