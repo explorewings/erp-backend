@@ -300,17 +300,17 @@ login; the public site stays read-only and unauthenticated.
 
 | Module | Purpose | Status |
 |--------|---------|--------|
-| Calendar | Bookings and schedules | Placeholder |
-| Resorts | Resort listings, pricing, imagery | Placeholder |
-| Packages | Itineraries, durations, pricing | Placeholder |
-| Clients | Customer records and details | Placeholder |
-| CRM | Pipeline, leads, follow-ups | Placeholder |
-| Settings | Workspace preferences | Placeholder |
-| Users | Team accounts (create/edit, roles) | Not yet built |
+| Calendar | Bookings and schedules | Built · `menu:calendar` |
+| Resorts | Resort listings, pricing, imagery | Built · `menu:resorts` |
+| Packages | Itineraries, durations, pricing | Built · `menu:packages` |
+| Reports | Daily reports and reminders | Built · `menu:reports` |
+| Clients | Customer records and details | Built · `menu:clients` |
+| CRM | Pipeline, leads, follow-ups | Built · `menu:crm` |
+| Settings | Users and permissions | Built · `menu:settings` (superadmin/superuser) |
 
 Resorts and Packages ultimately read from the same catalogue data the public site uses — the ERP
-just layers staff editing/administration on top. Clients, CRM, and Calendar are ERP-owned domains
-with no public counterpart.
+just layers staff editing/administration on top. Clients, CRM, Calendar, and Reports are ERP-owned
+domains with no public counterpart.
 
 | Concern | Customer site | ERP |
 |---------|---------------|-----|
@@ -368,21 +368,26 @@ JWT_EXPIRES_IN=7d
 ```
 erpnestbackend/
 ├─ scripts/
-│  └─ seed.ts                 # idempotent DDL + superadmin upsert
+│  ├─ seed.ts                 # idempotent DDL + superadmin upsert
+│  └─ migrate.cjs             # `npm run db:migrate` — ordered SQL files in src/db/migrations
 ├─ src/
 │  ├─ auth/
-│  │  ├─ guards/              # JwtGuard + RolesGuard (in progress)
+│  │  ├─ guards/              # JwtGuard + RolesGuard (wired on every controller)
 │  │  ├─ dto/login.dto.ts     # validates + normalises email
 │  │  ├─ auth.controller.ts   # POST /rest/v1/auth/login, GET /rest/v1/auth/me
-│  │  ├─ auth.service.ts      # bcrypt compare + JWT sign
+│  │  ├─ auth.service.ts      # bcrypt compare + JWT sign + grantedMenus
 │  │  └─ auth.module.ts       # JwtModule.registerAsync
+│  ├─ access/
+│  │  ├─ access.controller.ts # /rest/v1/settings/access/*
+│  │  ├─ access.service.ts    # grants, role lookup, hasMenuAccess
+│  │  ├─ menu-access.guard.ts # @MenuAccess('<code>') enforcement
+│  │  └─ access.module.ts     # @Global — exports AccessService + MenuAccessGuard
+│  ├─ settings/               # /rest/v1/settings/users + user access grants
 │  ├─ users/
-│  │  ├─ users.controller.ts  # POST /rest/v1/users (superadmin only) (in progress)
 │  │  ├─ users.service.ts     # findByEmail / findByUsername / create
 │  │  └─ users.module.ts
-│  ├─ schema/
-│  │  ├─ users.ts             # Drizzle table definition
-│  │  └─ index.ts
+│  ├─ schema/                 # users, access, access_items, and domain tables
+│  ├─ db/migrations/          # 0001…0028 ordered SQL migrations
 │  ├─ app.controller.ts       # GET /rest/v1/health
 │  ├─ app.module.ts
 │  ├─ database.module.ts      # global Pool + Drizzle provider (token: DRIZZLE)
@@ -444,9 +449,12 @@ account's password rather than duplicating it.
 | Endpoint | Method | Auth | Description |
 |----------|--------|------|-------------|
 | `/rest/v1/health` | GET | — | Health check |
-| `/rest/v1/auth/login` | POST | — | Email + password → `{ token, user }` |
+| `/rest/v1/auth/login` | POST | — | Email + password → `{ token, user, grantedMenus }` |
 | `/rest/v1/auth/me` | GET | JWT | Signed-in user's public profile |
-| `/rest/v1/users` | POST | JWT + `superadmin` | Create a user account |
+| `/rest/v1/settings/users` | POST | JWT + superadmin/superuser | Create a user account |
+
+All other ERP endpoints, including the `settings/*` and access-management routes, are listed under
+**"ERP Backend API"** below.
 
 **Request** (`POST /rest/v1/auth/login`):
 
@@ -499,11 +507,21 @@ JWT. Requires a valid `Authorization: Bearer <token>` header.
 5. On success a JWT is signed and returned with the public user object.
 6. The frontend stores `{ token, user }` in `localStorage` under the key `ew.erp.session`.
 
-**Guard infrastructure (not yet wired).** `JwtGuard` and `RolesGuard` exist in
-`src/auth/guards/` but are not applied to any controller or module. `RolesGuard` also has a
-latent bug (references `request` without extracting it from the execution context). Until they
-are wired up, all endpoints are unguarded except by the frontend route guard (a UX hint, not a
-security boundary).
+**Guards.** `JwtGuard`, `RolesGuard`, and `MenuAccessGuard` live in `src/auth/guards/` and
+`src/access/menu-access.guard.ts`. They are applied at the controller level:
+
+- `@UseGuards(JwtGuard, MenuAccessGuard, RolesGuard)` + `@MenuAccess('<menu code>')` on every
+  domain controller (calendar, clients, client-imports, crm, packages, resorts, reports).
+- `@UseGuards(JwtGuard, RolesGuard)` on `settings` and `settings/access`; admin-only routes add
+  `@Roles('superadmin', 'superuser')`.
+- `@UseGuards(JwtGuard)` only on `notifications` — the bell is a cross-cutting surface, not a menu
+  (see "Access Policy").
+
+`JwtGuard` verifies the bearer token and attaches the payload to `request.user`. `RolesGuard`
+re-reads the user's current role from the database (so a role change takes effect without a new
+token) and enforces `@Roles(...)`. `MenuAccessGuard` enforces `@MenuAccess(code)`; a missing or
+inactive menu item and a missing grant both return `403` naming the section. The frontend route
+guard remains a UX hint — the API guards are the security boundary.
 
 ---
 
@@ -537,19 +555,22 @@ erpfrontend/
 │  │  ├─ components/
 │  │  │  ├─ erp-layout.jsx         # shell: sidebar + topbar + <Outlet/>
 │  │  │  ├─ erp-sidebar.jsx        # brand lockup + navigation + boxed menu + footer
-│  │  │  ├─ erp-topbar.jsx         # current module + user menu
+│  │  │  ├─ erp-topbar.jsx         # current module + notification bell + user menu
 │  │  │  ├─ user-menu.jsx          # account dropdown (Sign out)
 │  │  │  ├─ page-header.jsx
 │  │  │  ├─ empty-state.jsx
-│  │  │  └─ section-pending.jsx    # placeholder for unbuilt modules
-│  │  ├─ pages/
-│  │  │  ├─ calendar.jsx           # placeholder (landing page)
-│  │  │  ├─ resorts.jsx            # placeholder
-│  │  │  ├─ packages.jsx           # placeholder
-│  │  │  ├─ clients.jsx            # placeholder
-│  │  │  ├─ crm.jsx                # placeholder
-│  │  │  └─ settings.jsx           # placeholder
-│  │  └─ nav.js                    # navigation items + HOME_PATH
+│  │  │  └─ section-pending.jsx    # scaffold component, no longer used by shipped pages
+│  │  └─ nav.js                    # NAV_ITEMS + MENU_KEYS + HOME_PATH + page-bar helpers
+│  ├─ calendar/                    # built module (pages, components, hooks, events, api)
+│  ├─ resorts/                     # built module (pages, components, api)
+│  ├─ packages/                    # built module (pages, components, category options, api)
+│  ├─ reports/                     # built module (pages, components, lib, api)
+│  ├─ clients/                     # built module (pages, components, client form, api)
+│  ├─ crm/                         # built module (pages, components, hooks, utils, api)
+│  ├─ settings/                    # Settings → Users & Permissions (pages, components, api)
+│  ├─ notifications/               # notification bell surface
+│  ├─ appcomponents/               # alert, drawer-backdrop, loader, page-bar, search-modal,
+│  │                               #   select, toast, tooltip
 │  ├─ App.jsx                      # router + auth guards
 │  ├─ index.css                    # design tokens + @font-face + browser surfaces
 │  └─ main.jsx
@@ -567,25 +588,30 @@ erpfrontend/
 
 | Path | Guard | Renders |
 |------|-------|---------|
-| `/login` | redirects to `/erp/calendar` when already signed in | `Login` |
-| `/erp` | `RequireAuth` → else `/login` | redirects to `/erp/calendar` |
-| `/erp/calendar` | `RequireAuth` | Calendar (landing) |
-| `/erp/resorts` | `RequireAuth` | Resorts |
-| `/erp/packages` | `RequireAuth` | Packages |
-| `/erp/clients` | `RequireAuth` | Clients |
-| `/erp/crm` | `RequireAuth` | CRM |
-| `/erp/settings` | `RequireAuth` | Settings |
-| `/` and `*` | — | redirect to `/erp/calendar` |
+| `/login` | redirects to `/erp` when already signed in | `Login` |
+| `/erp` | `RequireAuth` → else `/login` | `ErpLayout`; index route `HomeRoute` |
+| `/erp/no-access` | `RequireAuth` | `NoMenuAccess` ("No menu access assigned") |
+| `/erp/calendar` | `RequireMenuAccess menu:calendar` | Calendar (landing) |
+| `/erp/resorts` | `RequireMenuAccess menu:resorts` | Resorts |
+| `/erp/packages` | `RequireMenuAccess menu:packages` | Packages |
+| `/erp/reports` | `RequireMenuAccess menu:reports` | Reports |
+| `/erp/clients` | `RequireMenuAccess menu:clients` | Clients |
+| `/erp/crm` | `RequireMenuAccess menu:crm` | CRM |
+| `/erp/settings` | `RequireSuperadmin` + `RequireMenuAccess menu:settings` | Settings |
+| `/` and `*` | — | redirect to `/erp` |
 
-`RequireAuth` sends an unauthenticated visitor to `/login`; a signed-in visitor hitting `/login` is
-sent to `/erp`. The route guard is a UX hint, not a security boundary — the API's `JwtGuard` and
-`RolesGuard` do the real enforcement.
+`HomeRoute` sends a signed-in user to the calendar when granted, otherwise to the first granted
+menu in nav order, otherwise to `/erp/no-access`.
+
+`RequireAuth` sends an unauthenticated visitor to `/login`; `RequireMenuAccess` redirects to the
+first granted menu when the requested one is not granted. These guards are UX hints, not the
+security boundary — the API's `JwtGuard`, `RolesGuard`, and `MenuAccessGuard` enforce access.
 
 #### Session (`src/authetication/`)
 
 - **`api.js`** — `loginRequest({ email, password })` and `checkHealth()`; maps the Nest error payload to a readable message and reports an unreachable API distinctly. Uses `fetch` (no shared Axios client).
 - **`auth-context.js`** — `AuthContext` + `useAuth`. Kept in a `.js` file (no component exports) so the react-refresh lint rule stays green.
-- **`auth-provider.jsx`** — `AuthProvider` exposing `{ user, token, isAuthenticated, login, logout }`, persisting the session to `localStorage` so a refresh keeps you signed in. It re-checks access every 60 s while the API answers and every 10 s after a network failure; a successful check (or **Try again**) clears the "backend unreachable" screen.
+- **`auth-provider.jsx`** — `AuthProvider` exposing `{ user, token, isAuthenticated, canAccess, grantedMenus, login, logout }`, persisting the session to `localStorage` so a refresh keeps you signed in. It re-checks access every 60 s while the API answers and every 10 s after a network failure; a successful check (or **Try again**) clears the "backend unreachable" screen. Grants are re-read from `GET /settings/access/me`; only the first load blocks the UI, later refreshes keep the last known grants.
 - **Expired session** — any `401` handled by `getApiErrorMessage` shows "Your session has expired. Please sign in again." and fires the `ew:unauthorized` event (`UNAUTHORIZED_EVENT`), which makes the provider re-check the session at once instead of waiting for the next minute.
 - **`use-sign-out.js`** — shared `useSignOut()` hook used by both the sidebar footer and the topbar user menu.
 
@@ -622,7 +648,8 @@ navigation state. Design artifacts: `PRODUCT.md`, `DESIGN.md`, `.impeccable/desi
   content (`<Outlet/>`); the sidebar becomes an off-canvas drawer below `lg`. Page content replays
   one authored entrance (`ew-rise`, 0.62s ease-out) keyed to the route; reduced-motion respected.
 - **`erp-sidebar.jsx`** — brand lockup plus a single "Menus" label over a boxed list
-  (`divide-y divide-line`, `rounded-xs`, `overflow-hidden`) of 6 destinations. Active item takes
+  (`divide-y divide-line`, `rounded-xs`, `overflow-hidden`) of 7 destinations, filtered to the menus
+  the signed-in user can access. Active item takes
   Paper Ground fill, ink text, an orange icon, and a small orange dot. Collapses to a `72px` icon
   rail on `lg` (preference persists in `localStorage`); footer has a red Sign out button on the
   left rail and an icon-only collapse toggle at the right edge (stacked in the rail).
@@ -682,18 +709,18 @@ None. All listed work is complete; see "Caveats & next steps" for what remains.
 
 ### Caveats & next steps
 
-- **Guard wiring.** `JwtGuard` and `RolesGuard` exist but are not applied to any controller. Wire
-  them up and add `GET /rest/v1/auth/me` + `POST /rest/v1/users` (superadmin only) to make the
-  "Users" module functional. `RolesGuard` also has a latent bug (references `request` without
-  extracting it from the execution context).
+- **`menu:settings` double guard.** `App.jsx` wraps the Settings route in both `RequireSuperadmin`
+  and `RequireMenuAccess menuKey="menu:settings"`, but the backend never issues a `menu:settings`
+  grant (`getAllowedCodes` / `replaceForUser` filter it out). The second guard is redundant and a
+  candidate for removal; enforcement itself is role-based on the backend.
 - **Shared API client.** Module pages currently use `fetch` via `api.js`. A shared Axios client
   with a JWT interceptor and 401→logout would be needed once real data endpoints exist.
 - **Type system defects (deliberate, not fixed).** (1) `label` (12px) and `meta` (13px) are swapped
   between `tailwind.config.js` and `DESIGN.md`. (2) The type ramp uses plain string sizes, so
   Tailwind emits `font-size` only — the documented line-heights are not applied.
-- **Console modules.** All six are `SectionPending` placeholders. Build order:
-  Users → Resorts/Packages (reuse the existing catalogue) → Clients/CRM/Calendar (ERP-owned domains)
-  → Settings.
+- **Console modules.** Users, Resorts, Packages, Reports, Clients, CRM, and Calendar are built and
+  guarded; Settings holds the Users and Permissions tabs. Older `SectionPending` placeholders have
+  been replaced.
 - **`JWT_SECRET`** in `.env` is a development placeholder; **CORS is `origin: true`** — both must
   be tightened for production.
 - The ERP API and `nestbackend` share one Neon database; the ERP seed only adds the `users` table.
@@ -705,13 +732,14 @@ None. All listed work is complete; see "Caveats & next steps" for what remains.
 
 | Module | Backend | Frontend | Notes |
 |--------|---------|----------|-------|
-| Users | `POST /rest/v1/users` (not built) | placeholder | superadmin only; guards need wiring first |
-| Resorts | reuse `nestbackend` catalogue | placeholder | ERP layers admin on public data |
-| Packages | reuse `nestbackend` catalogue | placeholder | ERP layers admin on public data |
-| Clients | TBD | placeholder | ERP-owned |
-| CRM | TBD | placeholder | ERP-owned |
-| Calendar | TBD | placeholder | ERP-owned (landing page) |
-| Settings | TBD | placeholder | workspace prefs |
+| Users | `settings/users` (GET/POST/PATCH/DELETE) | Settings → Users | superadmin/superuser; `RolesGuard` wired |
+| Resorts | `resorts` API | built | ERP layers admin on public catalogue |
+| Packages | `packages` API | built | ERP layers admin on public catalogue |
+| Clients | `clients` + `client-imports` | built | ERP-owned; CSV import |
+| CRM | `crm` (+ deals, assignments) | built | ERP-owned |
+| Calendar | `calendar` | built | ERP-owned (landing page) |
+| Reports | `reports` | built | daily reports + reminder scheduler |
+| Settings | `settings/access/*` | built | Users + Permissions tabs |
 ---
 
 ### Troubleshooting: `EADDRINUSE :::3001`
@@ -747,7 +775,7 @@ For questions or issues, refer to:
 
 The ERP is a separate application surface from the public marketing site:
 
-- Frontend: `erpnestbackend`? No, frontend is `erpfrontend` (React 19 + Vite + Tailwind v3)
+- Frontend: `erpfrontend` (React 19 + Vite + Tailwind v3)
 - Backend: `erpnestbackend` (NestJS + Drizzle ORM over the same Neon PostgreSQL)
 - API port: `3001`
 - Global API prefix: `/rest/v1`
@@ -756,14 +784,21 @@ The ERP is a separate application surface from the public marketing site:
 
 ### ERP Backend Modules
 
+Registration order is significant: `AccessModule` is `@Global`, so `AccessService` and
+`MenuAccessGuard` are injectable everywhere (including `AuthModule`, which needs `AccessService` to
+resolve `grantedMenus` at login).
+
 Registered in `src/app.module.ts`:
 
 1. `ConfigModule` (global)
 2. `DatabaseModule`
 3. `UsersModule`
 4. `SettingsModule`
-5. `AccessModule`
-6. `AuthModule`
+5. `PackagesModule`
+6. `AccessModule`
+7. `AuthModule`
+8. `ResortsModule`, `ClientsModule`, `ClientImportsModule`, `CrmModule`, `CalendarModule`,
+   `NotificationsModule`, `ReportsModule`
 
 ### ERP Database Tables
 
@@ -795,13 +830,14 @@ Defined in `src/schema/access-items.ts`.
 | is_active | boolean | Whether item is available |
 | created_at | timestamptz | Default now |
 
-Seeded menu codes:
+Seeded menu codes (migrations `0003_add_access_items.sql` and `0016_create_reports.sql`):
 - `menu:calendar`
 - `menu:clients`
 - `menu:crm`
 - `menu:resorts`
 - `menu:packages`
 - `menu:settings`
+- `menu:reports`
 
 #### `access`
 
@@ -810,20 +846,31 @@ Defined in `src/schema/access.ts`.
 | Column | Type | Description |
 |--------|------|-------------|
 | id | uuid | Primary key |
-| user_id | uuid | FK to `users.id` (cascade delete) |
-| code | text | FK to `access_items.code` (cascade delete) |
+| user_id | uuid | FK to `users.id`, `ON DELETE CASCADE` (migration `0002`) |
+| code | text | Access item code, e.g. `menu:calendar` — not a DB-level FK |
 | type | text | `menu`, etc. |
-| allowed | boolean | Whether access is granted |
+| allowed | boolean | Only `true` rows are ever stored (see Access Policy) |
 | created_at | timestamptz | Default now |
 
-Unique constraint: `(user_id, code)`.
+Unique constraint: `(user_id, code)`; indexed on `user_id`.
 
 ### Access Policy
 
-- **Superadmin**: forced all access, ignores table rows.
-- **No access rows for user**: default allow-all.
-- **Any rows for user**: allowed codes are only those with `allowed = true`; rows with `allowed = false` explicitly deny.
-- `menu:settings` is additionally hard-restricted to superadmin only, both frontend and backend.
+The rule is **explicit grants, default deny** (see `docs/menu-access.md`):
+
+- **Superadmin / superuser**: every active menu, bypassing `access` rows.
+- **No grant row for a user**: the menu is denied. A missing row is not an allow.
+- **Grant rows**: only rows with `allowed = true` count, and only for codes that still exist as
+  active `menu` items. Only positive grants are stored — unchecking a menu deletes its row, so
+  legacy `allowed = false` rows are unnecessary and were removed by migration
+  `0017_explicit_menu_grants.sql`.
+- **`menu:settings`**: hard-restricted to superadmin/superuser on both frontend and backend, and
+  never issued as a grant by `getAllowedCodes` / `replaceForUser` / `setMenuAccess`.
+- **Notifications**: intentionally not menu-gated; every signed-in user keeps their bell.
+
+Enforced in three places with the same rule: the frontend sidebar and `RequireMenuAccess` route
+guard, the backend `MenuAccessGuard`, and `ReportsService` / the report reminder scheduler
+(`menu:reports`).
 
 ### ERP Backend API
 
@@ -832,22 +879,26 @@ Base path under global prefix: `/rest/v1`.
 Auth:
 - `POST /rest/v1/auth/login`
   - Body: email, password
-  - Response: token, user, deniedMenus (`null` for allow-all)
+  - Response: `{ token, user, grantedMenus }` (`grantedMenus` is every active menu for a
+    superadmin/superuser)
+- `GET /rest/v1/auth/me`
 - `GET /rest/v1/health`
 
-Settings:
+Settings — `@UseGuards(JwtGuard, RolesGuard)`:
 - `GET /rest/v1/settings/users`
-- `POST /rest/v1/settings/users` (superadmin)
-- `PATCH /rest/v1/settings/users/:id` (superadmin)
-- `DELETE /rest/v1/settings/users/:id` (superadmin)
+- `POST /rest/v1/settings/users` (superadmin/superuser)
+- `POST /rest/v1/settings/users/check-availability` (superadmin/superuser)
+- `GET /rest/v1/settings/users/:id/deal-count` (superadmin/superuser)
+- `PATCH /rest/v1/settings/users/:id` (superadmin/superuser)
+- `DELETE /rest/v1/settings/users/:id` (superadmin/superuser)
 
-Access:
-- `GET /rest/v1/settings/access/me`
-- `GET /rest/v1/settings/access/items?type=menu`
-- `GET /rest/v1/settings/access/:userId` (superadmin)
-- `PUT /rest/v1/settings/access/:userId` (superadmin)
-- `GET /rest/v1/settings/access/menu/:code` (superadmin)
-- `PUT /rest/v1/settings/access/menu/:code` (superadmin)
+Access — `@UseGuards(JwtGuard, RolesGuard)`:
+- `GET /rest/v1/settings/access/me` — the caller's granted menu codes + role
+- `GET /rest/v1/settings/access/items?type=menu` — active access items, ordered by `display_order`
+- `GET /rest/v1/settings/access/menu/:code` (superadmin/superuser)
+- `PUT /rest/v1/settings/access/menu/:code` (superadmin/superuser) — replace the grant set for one menu
+- `GET /rest/v1/settings/access/:userId` (superadmin/superuser) — a user's grant rows
+- `PUT /rest/v1/settings/access/:userId` (superadmin/superuser) — replace a user's grant set
 
 ### ERP Frontend
 
@@ -856,14 +907,18 @@ Access:
 `src/App.jsx`:
 - `/login`
 - `/erp` protected shell
-- child routes: calendar, resorts, packages, clients, crm, settings
-- `/erp/settings` is wrapped in a `RequireSuperadmin` guard.
+- child routes: calendar, resorts, packages, reports, clients, crm, settings — each wrapped in
+  `RequireMenuAccess menuKey="menu:<section>"`
+- `/erp/settings` is additionally wrapped in a `RequireSuperadmin` guard (inherited from the earlier
+  admin-only design; the backend enforces the same rule via `@Roles`)
+- `/erp/no-access` is the fallback when no menu is granted
 
 #### Navigation
 
 `src/erplayout/nav.js`:
 - `NAV_ITEMS` (labels, routes, icons, descriptions, and stable `key` values)
-- `HOME_PATH`
+- `MENU_KEYS` — every menu key in nav order
+- `HOME_PATH` (falls back to the first granted menu)
 - `getSectionLabel(pathname)`
 - `hasPageBar(pathname)` / `hasPinnedPageBar(pathname)` — which pages use the shared page bar (see **ERP shell**)
 
@@ -873,7 +928,10 @@ Sidebar filters `NAV_ITEMS` by `useAuth().canAccess(item.key)`.
 
 `src/authetication/`:
 - `AuthProvider` stores session in `localStorage` (`ew.erp.session`)
-- Exposes `user`, `token`, `canAccess`, `login`, `logout`
+- Exposes `user`, `token`, `canAccess`, `login`, `logout`, plus access-refresh state
+  (`menuAccessLoading`, `accessRefreshError`, `sessionExpired`, `backendUnreachable`)
+- Re-fetches `/settings/access/me` every 60 s (10 s while the API is unreachable) and on window
+  focus; a failed refresh keeps the last known grants and fails closed on first load
 
 #### Settings Module (`src/settings/`)
 
@@ -976,3 +1034,42 @@ Full design system documentation is in:
 - `settings` access manager controls `menu:packages`
 - Settings group and route belong under `src/settings`;
   the route is guarded by `RequireMenuAccess menuKey="menu:packages"` in `App.jsx`.
+
+---
+
+## Permissions Module (reference)
+
+### Where the rule lives
+
+| Layer | File | Enforces |
+|-------|------|----------|
+| Store | `src/schema/access.ts`, `src/schema/access-items.ts` | `access` grants, `access_items` menu catalogue |
+| Policy | `src/access/access.service.ts` | `getAllowedCodes`, `replaceForUser`, `setMenuAccess`, `hasMenuAccess`, `isSuperuser` |
+| Route guard | `src/access/menu-access.guard.ts` | `@MenuAccess('<code>')` → `403` naming the section |
+| Role guard | `src/auth/guards/roles.guard.ts` | `@Roles(...)` against the freshest DB role |
+| Admin API | `src/access/access.controller.ts` | `/settings/access/*` |
+| Login | `src/auth/auth.service.ts` | returns `grantedMenus` for the session |
+| Scheduler | `src/reports/reports.reminder.ts` | same rule in SQL for report reminders |
+| Frontend | `erpfrontend/src/authetication/auth-provider.jsx`, `App.jsx`, `erplayout/nav.js` | sidebar filter + route guards |
+
+### Invariants worth preserving
+
+1. **Default deny.** A missing grant row denies the menu; nothing but an active `allowed = true`
+   row for an active menu item opens it. Superadmins/superusers bypass.
+2. **Positive rows only.** `replaceForUser` and `setMenuAccess` delete then insert the selected set;
+   unchecking a menu removes the row. Legacy deny rows were purged by `0017`.
+3. **`menu:settings` is never granted.** It is excluded in `getAllowedCodes`, `replaceForUser`,
+   `setMenuAccess`, the Settings user-create path, and the create-user modal. It is role-gated.
+4. **Fail closed.** A failed `/settings/access/me` refresh keeps the last grants, but never renders a
+   menu that was never granted; the first load blocks on the check.
+5. **Notifications are not menu-gated** by design.
+
+### Changing the policy
+
+Edit `AccessService` (single source for backend checks) and mirror it in
+`erpfrontend/src/authetication/auth-provider.jsx` if the frontend rule differs. Any raw SQL copy —
+currently `reports.reminder.ts` — must be updated too. `docs/menu-access.md` is the human-facing
+statement of the rule; keep it in step.
+
+**Last doc sync:** 13 December 2026 (code-verified against `src/access`, `src/settings`,
+`src/auth/guards`, `erpfrontend/src/App.jsx`).
