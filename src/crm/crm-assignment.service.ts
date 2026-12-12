@@ -16,6 +16,7 @@ import {
   CrmPipelineActivityAction,
   users,
 } from '../schema';
+import { logClientActivities } from '../clients/client-activity';
 import { CrmUser } from './crm-access';
 import {
   CRM_DEAL_ASSIGNMENT_METHODS,
@@ -463,7 +464,7 @@ export class CrmAssignmentService {
       }
 
       const batch = await tx
-        .select({ id: crmDeals.id })
+        .select({ id: crmDeals.id, clientId: crmDeals.clientId })
         .from(crmDeals)
         .where(and(eq(crmDeals.pipelineId, pipelineId), isNull(crmDeals.assignedUserId)))
         .orderBy(asc(crmDeals.createdAt), asc(crmDeals.id))
@@ -503,6 +504,26 @@ export class CrmAssignmentService {
         .where(and(eq(crmDeals.pipelineId, pipelineId), isNull(crmDeals.assignedUserId)));
 
       if (assignments.length > 0) {
+        const perUser = await this.perUser(tx, assignments.map(({ assignedUserId }) => assignedUserId));
+        const names = new Map(perUser.map((row) => [row.userId, row.username]));
+        const clientByDeal = new Map(batch.map((row) => [row.id, row.clientId]));
+        await logClientActivities(
+          tx,
+          assignments.map(({ dealId, assignedUserId }) => ({
+            clientId: clientByDeal.get(dealId)!,
+            dealId,
+            actorId: user.id,
+            action: 'assignment_changed' as const,
+            meta: {
+              pipelineId,
+              pipelineName: pipeline.name,
+              fromUserId: null,
+              toUserId: assignedUserId,
+              toUsername: names.get(assignedUserId) ?? null,
+              method,
+            },
+          })),
+        );
         await logPipelineActivity(tx, {
           pipelineId,
           action: 'deals_assigned',
@@ -511,7 +532,7 @@ export class CrmAssignmentService {
           meta: {
             method,
             count: assignments.length,
-            perUser: await this.perUser(tx, assignments.map(({ assignedUserId }) => assignedUserId)),
+            perUser,
             remaining,
           },
         });
@@ -537,7 +558,7 @@ export class CrmAssignmentService {
     await this.pipelines.getVisiblePipeline(pipelineId, user);
 
     return this.db.transaction(async (tx) => {
-      await this.lockPipeline(tx, pipelineId);
+      const pipeline = await this.lockPipeline(tx, pipelineId);
       const bySource = and(
         eq(crmDeals.pipelineId, pipelineId),
         isNotNull(crmDeals.assignedUserId),
@@ -546,7 +567,7 @@ export class CrmAssignmentService {
       );
 
       const batch = await tx
-        .select({ id: crmDeals.id, ownerId: crmDeals.assignedUserId })
+        .select({ id: crmDeals.id, clientId: crmDeals.clientId, ownerId: crmDeals.assignedUserId })
         .from(crmDeals)
         .where(bySource)
         .orderBy(asc(crmDeals.createdAt), asc(crmDeals.id))
@@ -569,6 +590,23 @@ export class CrmAssignmentService {
         const perUser = await this.perUser(
           tx,
           batch.map((row) => row.ownerId).filter((id): id is string => Boolean(id)),
+        );
+        const names = new Map(perUser.map((row) => [row.userId, row.username]));
+        await logClientActivities(
+          tx,
+          batch.map((row) => ({
+            clientId: row.clientId,
+            dealId: row.id,
+            actorId: user.id,
+            action: 'assignment_changed' as const,
+            meta: {
+              pipelineId,
+              pipelineName: pipeline.name,
+              fromUserId: row.ownerId,
+              fromUsername: row.ownerId ? (names.get(row.ownerId) ?? null) : null,
+              toUserId: null,
+            },
+          })),
         );
         await logPipelineActivity(tx, {
           pipelineId,

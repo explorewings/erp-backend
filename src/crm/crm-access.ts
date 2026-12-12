@@ -7,6 +7,15 @@ export function isSuperRole(role: string): boolean {
 }
 
 /**
+ * Assignment managers work with every deal of a pipeline; everyone else only
+ * with the deals assigned to them. Super roles for now; Settings → Permissions
+ * will extend this one check (WI-1c).
+ */
+export function canManageAssignment(user: CrmUser): boolean {
+  return isSuperRole(user.role);
+}
+
+/**
  * Who may see (and work inside) a pipeline:
  * superadmin/superuser, the pipeline's creator, or a user granted access.
  */

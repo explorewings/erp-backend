@@ -32,10 +32,22 @@ export const clients = pgTable(
   }),
 );
 
+export const CLIENT_ACTIVITY_ACTIONS = [
+  'created',
+  'updated',
+  'added_to_pipeline',
+  'stage_changed',
+  'assignment_changed',
+  'pipeline_changed',
+  'removed_from_pipeline',
+  'remark_added',
+] as const;
+export type ClientActivityAction = (typeof CLIENT_ACTIVITY_ACTIONS)[number];
+
 /**
- * Thread/audit log for one client (mirrors calendar_event_log).
- * `action` is 'created' | 'updated'; `meta` carries { source, importId,
- * importName?, changedFields? }.
+ * Everything that happened to a client, in every pipeline: the source of truth
+ * for both the client's History and each deal's History (rows with its
+ * `dealId`). Entries are written through clients/client-activity.ts.
  */
 export const clientActivityLog = pgTable(
   'client_activity_log',
@@ -45,13 +57,20 @@ export const clientActivityLog = pgTable(
       .notNull()
       .references(() => clients.id, { onDelete: 'cascade' }),
     actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
-    action: text('action').notNull(),
+    /** Not a foreign key: entries stay after the deal is deleted. */
+    dealId: integer('deal_id'),
+    /** Username at write time, so deleted users still show. */
+    actorName: text('actor_name'),
+    action: text('action').$type<ClientActivityAction>().notNull(),
     meta: jsonb('meta'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
     clientIdx: index('client_activity_log_client_idx').on(table.clientId),
     createdIdx: index('client_activity_log_created_idx').on(table.createdAt),
+    dealIdx: index('client_activity_log_deal_idx')
+      .on(table.dealId, table.createdAt.desc(), table.id.desc())
+      .where(sql`${table.dealId} IS NOT NULL`),
   }),
 );
 

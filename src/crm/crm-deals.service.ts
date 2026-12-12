@@ -1,7 +1,8 @@
-import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { and, asc, desc, eq, ilike, inArray, lte, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
-import { ClientsService, logClientActivity, logClientActivities } from '../clients/clients.service';
+import { logClientActivities, logClientActivity } from '../clients/client-activity';
+import { ClientsService } from '../clients/clients.service';
 import { DRIZZLE, DrizzleDb } from '../database.module';
 import {
   ClientRow,
@@ -11,11 +12,13 @@ import {
   clients,
   crmDeals,
   crmPipelineStages,
+  crmPipelines,
   users,
 } from '../schema';
-import { CrmUser } from './crm-access';
+import { canManageAssignment, CrmUser } from './crm-access';
 import { CrmAssignmentService, CrmTx } from './crm-assignment.service';
 import { CrmService } from './crm.service';
+import { AddDealRemarkDto } from './dto/add-deal-remark.dto';
 import { AssignCrmDealDto } from './dto/assign-deal.dto';
 import { CreateCrmDealDto } from './dto/create-deal.dto';
 import { DeleteCrmDealsDto } from './dto/delete-deals.dto';
@@ -332,7 +335,7 @@ export class CrmDealsService {
         const lockedPipeline = await this.assignment.lockPipeline(tx, pipelineId);
         const [assignedUserId] = await this.assignment.chooseAssignees(tx, lockedPipeline, user.id, 1);
         const [firstStage] = await tx
-          .select({ id: crmPipelineStages.id })
+          .select({ id: crmPipelineStages.id, name: crmPipelineStages.name })
           .from(crmPipelineStages)
           .where(eq(crmPipelineStages.pipelineId, pipelineId))
           .orderBy(asc(crmPipelineStages.position), asc(crmPipelineStages.id))
@@ -362,6 +365,21 @@ export class CrmDealsService {
           .returning();
 
         const usernames = await this.getUsernames(tx, deal.createdBy, deal.assignedUserId);
+        await logClientActivity(tx, {
+          clientId: client.id,
+          dealId: deal.id,
+          actorId: user.id,
+          action: 'added_to_pipeline',
+          meta: {
+            pipelineId,
+            pipelineName: lockedPipeline.name,
+            stageId: firstStage.id,
+            stageName: firstStage.name,
+            toUserId: deal.assignedUserId,
+            toUsername: deal.assignedUserId ? (usernames.get(deal.assignedUserId) ?? null) : null,
+            method: deal.assignmentSource,
+          },
+        });
         return toDealResponse(
           deal,
           client,
@@ -385,7 +403,7 @@ export class CrmDealsService {
     return this.db.transaction(async (tx) => {
       const lockedPipeline = await this.assignment.lockPipeline(tx, pipelineId);
       const [firstStage] = await tx
-        .select({ id: crmPipelineStages.id })
+        .select({ id: crmPipelineStages.id, name: crmPipelineStages.name })
         .from(crmPipelineStages)
         .where(eq(crmPipelineStages.pipelineId, pipelineId))
         .orderBy(asc(crmPipelineStages.position), asc(crmPipelineStages.id))
@@ -433,17 +451,32 @@ export class CrmDealsService {
           })),
         )
         .onConflictDoNothing()
-        .returning({ clientId: crmDeals.clientId, assignedUserId: crmDeals.assignedUserId });
+        .returning({
+          id: crmDeals.id,
+          clientId: crmDeals.clientId,
+          assignedUserId: crmDeals.assignedUserId,
+          assignmentSource: crmDeals.assignmentSource,
+        });
+      const ownerNames = await this.getUsernames(tx, ...addedDeals.map((deal) => deal.assignedUserId));
 
       // Record who added each client into this pipeline (client History thread)
       // in ONE statement — one insert per row slowed bulk adds down.
       await logClientActivities(
         tx,
-        addedDeals.map(({ clientId }) => ({
-          clientId,
+        addedDeals.map((deal) => ({
+          clientId: deal.clientId,
+          dealId: deal.id,
           actorId: user.id,
           action: 'added_to_pipeline' as const,
-          meta: { pipelineId, pipelineName: lockedPipeline.name },
+          meta: {
+            pipelineId,
+            pipelineName: lockedPipeline.name,
+            stageId: firstStage.id,
+            stageName: firstStage.name,
+            toUserId: deal.assignedUserId,
+            toUsername: deal.assignedUserId ? (ownerNames.get(deal.assignedUserId) ?? null) : null,
+            method: deal.assignmentSource,
+          },
         })),
       );
 
@@ -522,9 +555,11 @@ export class CrmDealsService {
         // Deadlock-free lock order: pipelines (ascending) → deals (ascending) → target stages.
         const lockIds = [...new Set([target.id, ...sourcePipelineIds])].sort((a, b) => a - b);
         let targetRow: LockedPipeline | null = null;
+        let sourceRow: LockedPipeline | null = null;
         for (const id of lockIds) {
           const row = await this.assignment.lockPipeline(tx, id);
           if (id === target.id) targetRow = row;
+          else sourceRow = row;
         }
         if (!targetRow) throw new NotFoundException('Pipeline not found.');
 
@@ -643,26 +678,47 @@ export class CrmDealsService {
           for (const deal of inserted) {
             done.push({ deal, client: clientByClientId.get(deal.clientId)! });
           }
-          // Same client-log action bulk add writes, so the client's History
-          // thread records the copy in one statement.
-          await logClientActivities(
-            tx,
-            done.map(({ deal }) => ({
-              clientId: deal.clientId,
-              actorId: user.id,
-              action: 'added_to_pipeline' as const,
-              meta: {
-                pipelineId: target.id,
-                pipelineName: target.name,
-                copiedFromPipelineId: sourcePipelineIds[0] ?? null,
-              },
-            })),
-          );
         }
 
         const usernames = await this.getUsernames(
           tx,
           ...done.flatMap(({ deal }) => [deal.createdBy, deal.assignedUserId]),
+          ...lockedDeals.map((deal) => deal.assignedUserId),
+        );
+        // A moved deal keeps its id, so its history goes with it; a deal added
+        // to another pipeline is new, and this is the first entry it has.
+        const stageNames = await this.stageNames(tx, lockedDeals.map((deal) => deal.stageId));
+        const sourceByClient = new Map(lockedDeals.map((deal) => [deal.clientId, deal]));
+        await logClientActivities(
+          tx,
+          done.map(({ deal }) => {
+            const source = sourceByClient.get(deal.clientId)!;
+            return {
+              clientId: deal.clientId,
+              dealId: deal.id,
+              actorId: user.id,
+              action: dto.mode === 'move' ? ('pipeline_changed' as const) : ('added_to_pipeline' as const),
+              meta: {
+                pipelineId: target.id,
+                pipelineName: target.name,
+                stageId: entryStage.id,
+                stageName: entryStage.name,
+                fromPipelineId: source.pipelineId,
+                fromPipelineName: sourceRow?.name ?? null,
+                fromStageId: source.stageId,
+                fromStageName: stageNames.get(source.stageId) ?? null,
+                ...(dto.mode === 'move'
+                  ? {
+                      fromUserId: source.assignedUserId,
+                      fromUsername: source.assignedUserId ? (usernames.get(source.assignedUserId) ?? null) : null,
+                    }
+                  : { fromDealId: source.id }),
+                toUserId: deal.assignedUserId,
+                toUsername: deal.assignedUserId ? (usernames.get(deal.assignedUserId) ?? null) : null,
+                method: deal.assignmentSource,
+              },
+            };
+          }),
         );
         return {
           mode: dto.mode,
@@ -692,6 +748,98 @@ export class CrmDealsService {
     }
   }
 
+  private async stageNames(tx: CrmTx, stageIds: number[]) {
+    const ids = [...new Set(stageIds)];
+    if (ids.length === 0) return new Map<number, string>();
+    const rows = await tx
+      .select({ id: crmPipelineStages.id, name: crmPipelineStages.name })
+      .from(crmPipelineStages)
+      .where(inArray(crmPipelineStages.id, ids));
+    return new Map(rows.map(({ id, name }) => [id, name]));
+  }
+
+  /** The deal is gone, but this and its earlier entries stay in the client's history. */
+  private async logRemovedDeals(
+    tx: CrmTx,
+    deals: CrmDealRow[],
+    pipeline: { id: number; name: string },
+    user: CrmUser,
+  ) {
+    const stageNames = await this.stageNames(tx, deals.map((deal) => deal.stageId));
+    await logClientActivities(
+      tx,
+      deals.map((deal) => ({
+        clientId: deal.clientId,
+        dealId: deal.id,
+        actorId: user.id,
+        action: 'removed_from_pipeline' as const,
+        meta: {
+          pipelineId: pipeline.id,
+          pipelineName: pipeline.name,
+          stageId: deal.stageId,
+          stageName: stageNames.get(deal.stageId) ?? null,
+          reason: 'deal_deleted' as const,
+        },
+      })),
+    );
+  }
+
+  /**
+   * A deal's history and remarks are for assignment managers and the deal's
+   * owner: 404 when the pipeline is hidden, 403 when the deal is someone else's.
+   */
+  private async assertHistoryAccess(dealId: number, user: CrmUser) {
+    const [deal] = await this.db.select().from(crmDeals).where(eq(crmDeals.id, dealId)).limit(1);
+    if (!deal) throw new NotFoundException('Deal not found.');
+    await this.pipelines.getVisiblePipeline(deal.pipelineId, user);
+    this.assertHistoryOwner(deal.assignedUserId, user);
+  }
+
+  private assertHistoryOwner(assignedUserId: string | null, user: CrmUser) {
+    if (!canManageAssignment(user) && assignedUserId !== user.id) {
+      throw new ForbiddenException('You can only see the history of deals assigned to you.');
+    }
+  }
+
+  /** The deal's own history, latest first, 20 per page. */
+  async dealHistory(dealId: number, page: number, user: CrmUser) {
+    await this.assertHistoryAccess(dealId, user);
+    return this.clientsService.dealHistory(dealId, page);
+  }
+
+  /** Adds a remark to the deal's history. Remarks are permanent, like every other entry. */
+  async addRemark(dealId: number, dto: AddDealRemarkDto, user: CrmUser) {
+    await this.assertHistoryAccess(dealId, user);
+    await this.db.transaction(async (tx) => {
+      // Locked and re-read: the deal may have moved or been deleted meanwhile.
+      const [deal] = await tx
+        .select({
+          clientId: crmDeals.clientId,
+          assignedUserId: crmDeals.assignedUserId,
+          pipelineId: crmDeals.pipelineId,
+          pipelineName: crmPipelines.name,
+          stageId: crmDeals.stageId,
+          stageName: crmPipelineStages.name,
+        })
+        .from(crmDeals)
+        .innerJoin(crmPipelines, eq(crmPipelines.id, crmDeals.pipelineId))
+        .innerJoin(crmPipelineStages, eq(crmPipelineStages.id, crmDeals.stageId))
+        .where(eq(crmDeals.id, dealId))
+        .for('update', { of: crmDeals });
+      if (!deal) throw new NotFoundException('Deal not found.');
+      const { clientId, assignedUserId, ...place } = deal;
+      this.assertHistoryOwner(assignedUserId, user);
+      await logClientActivity(tx, {
+        clientId,
+        dealId,
+        actorId: user.id,
+        action: 'remark_added',
+        meta: { ...place, text: dto.text },
+      });
+    });
+    return this.clientsService.dealHistory(dealId, 1);
+  }
+
   /** Deletes one chunk of deals from a visible pipeline; clients remain intact. */
   async removeDeals(dto: DeleteCrmDealsDto, user: CrmUser) {
     const dealIds = [...new Set(dto.dealIds)];
@@ -706,7 +854,8 @@ export class CrmDealsService {
             inArray(crmDeals.id, dealIds),
           ),
         )
-        .returning({ id: crmDeals.id });
+        .returning();
+      await this.logRemovedDeals(tx, deleted, lockedPipeline, user);
       return {
         deletedCount: deleted.length,
         missingCount: dealIds.length - deleted.length,
@@ -729,8 +878,9 @@ export class CrmDealsService {
       if (!deal) throw new NotFoundException('Deal not found.');
 
       const [stage] = await tx
-        .select({ id: crmPipelineStages.id })
+        .select({ id: crmPipelineStages.id, name: crmPipelineStages.name, pipelineName: crmPipelines.name })
         .from(crmPipelineStages)
+        .innerJoin(crmPipelines, eq(crmPipelines.id, crmPipelineStages.pipelineId))
         .where(and(eq(crmPipelineStages.id, stageId), eq(crmPipelineStages.pipelineId, deal.pipelineId)))
         .limit(1);
       if (!stage) throw new BadRequestException('That stage does not belong to this deal’s pipeline.');
@@ -743,6 +893,23 @@ export class CrmDealsService {
               .set({ stageId, updatedAt: new Date() })
               .where(eq(crmDeals.id, dealId))
               .returning();
+      if (deal.stageId !== stageId) {
+        const stageNames = await this.stageNames(tx, [deal.stageId]);
+        await logClientActivity(tx, {
+          clientId: deal.clientId,
+          dealId,
+          actorId: user.id,
+          action: 'stage_changed',
+          meta: {
+            pipelineId: deal.pipelineId,
+            pipelineName: stage.pipelineName,
+            fromStageId: deal.stageId,
+            fromStageName: stageNames.get(deal.stageId) ?? null,
+            stageId,
+            stageName: stage.name,
+          },
+        });
+      }
 
       const client = await this.getDealClient(tx, updated.clientId);
       const usernames = await this.getUsernames(tx, updated.createdBy, updated.assignedUserId);
@@ -791,7 +958,24 @@ export class CrmDealsService {
         .where(eq(crmDeals.id, dealId))
         .returning();
       const client = await this.getDealClient(tx, updated.clientId);
-      const usernames = await this.getUsernames(tx, updated.createdBy, updated.assignedUserId);
+      const usernames = await this.getUsernames(tx, updated.createdBy, updated.assignedUserId, deal.assignedUserId);
+      if (deal.assignedUserId !== updated.assignedUserId) {
+        await logClientActivity(tx, {
+          clientId: deal.clientId,
+          dealId,
+          actorId: user.id,
+          action: 'assignment_changed',
+          meta: {
+            pipelineId: pipeline.id,
+            pipelineName: pipeline.name,
+            fromUserId: deal.assignedUserId,
+            fromUsername: deal.assignedUserId ? (usernames.get(deal.assignedUserId) ?? null) : null,
+            toUserId: updated.assignedUserId,
+            toUsername: updated.assignedUserId ? (usernames.get(updated.assignedUserId) ?? null) : null,
+            method: updated.assignmentSource,
+          },
+        });
+      }
       return toDealResponse(
         updated,
         client,
@@ -815,8 +999,9 @@ export class CrmDealsService {
       const [deleted] = await tx
         .delete(crmDeals)
         .where(and(eq(crmDeals.id, dealId), eq(crmDeals.pipelineId, pipeline.id)))
-        .returning({ id: crmDeals.id });
+        .returning();
       if (!deleted) throw new NotFoundException('Deal not found.');
+      await this.logRemovedDeals(tx, [deleted], pipeline, user);
       return { id: deleted.id, deleted: true };
     });
   }

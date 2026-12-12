@@ -16,6 +16,7 @@ import { Roles, RolesGuard } from '../auth/guards/roles.guard';
 import { MenuAccess, MenuAccessGuard } from '../access/menu-access.guard';
 import { CrmUser } from './crm-access';
 import { CrmDealsService } from './crm-deals.service';
+import { AddDealRemarkDto } from './dto/add-deal-remark.dto';
 import { AssignCrmDealDto } from './dto/assign-deal.dto';
 import { AddExistingCrmDealsDto } from './dto/add-existing-deals.dto';
 import { CrmBoardQueryDto, CrmDealIdsQueryDto, CrmStageDealsQueryDto } from './dto/board-query.dto';
@@ -128,6 +129,26 @@ export class CrmDealsController {
   @Post('deals/delete')
   removeMany(@Req() req: AuthedRequest, @Body() dto: DeleteCrmDealsDto) {
     return this.deals.removeDeals(dto, req.user);
+  }
+
+  /** The deal's history, latest first, 20 per page. */
+  @Get('deals/:dealId/history')
+  history(
+    @Req() req: AuthedRequest,
+    @Param('dealId', ParseIntPipe) dealId: number,
+    @Query('page') page: number,
+  ) {
+    return this.deals.dealHistory(dealId, page ?? 1, req.user);
+  }
+
+  /** Adds a remark; returns the first page of the refreshed history. */
+  @Post('deals/:dealId/remarks')
+  addRemark(
+    @Req() req: AuthedRequest,
+    @Param('dealId', ParseIntPipe) dealId: number,
+    @Body() dto: AddDealRemarkDto,
+  ) {
+    return this.deals.addRemark(dealId, dto, req.user);
   }
 
   /** Move a deal to another stage of its pipeline. */

@@ -1,7 +1,8 @@
 import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { and, desc, eq, ilike, inArray, or, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, inArray, or, sql, SQL } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDb } from '../database.module';
 import { clientActivityLog, clientImports, clients, users } from '../schema';
+import { logClientActivity } from './client-activity';
 import { CreateClientDto } from './dto/create-client.dto';
 
 /** Fields the list returns, plus provenance for the details History tab. */
@@ -19,48 +20,6 @@ const clientWithProvenance = {
   createdAt: clients.createdAt,
   updatedAt: clients.updatedAt,
 };
-
-export type ClientActivityMeta = {
-  source?: string;
-  importId?: number | null;
-  importName?: string | null;
-  via?: string;
-  pipelineId?: number;
-  pipelineName?: string | null;
-  changedFields?: string[];
-};
-
-/** Write one activity-log entry. Accepts a tx handle or the main db. */
-export async function logClientActivity(
-  db: DrizzleDb | any,
-  input: { clientId: number; actorId?: string | null; action: 'created' | 'updated' | 'added_to_pipeline'; meta?: ClientActivityMeta },
-) {
-  await db.insert(clientActivityLog).values({
-    clientId: input.clientId,
-    actorId: input.actorId ?? null,
-    action: input.action,
-    meta: input.meta ?? null,
-  });
-}
-
-/**
- * Write many activity-log entries in ONE statement (bulk add / import
- * batches). One insert per row was the main slowdown in bulk operations.
- */
-export async function logClientActivities(
-  db: DrizzleDb | any,
-  inputs: { clientId: number; actorId?: string | null; action: 'created' | 'updated' | 'added_to_pipeline'; meta?: ClientActivityMeta }[],
-) {
-  if (!inputs.length) return;
-  await db.insert(clientActivityLog).values(
-    inputs.map((input) => ({
-      clientId: input.clientId,
-      actorId: input.actorId ?? null,
-      action: input.action,
-      meta: input.meta ?? null,
-    })),
-  );
-}
 
 @Injectable()
 export class ClientsService {
@@ -152,28 +111,45 @@ export class ClientsService {
     return row ?? null;
   }
 
-  /** Thread history for one client, latest first, 20 per page (calendar-style). */
+  /** Everything that happened to one client, latest first. */
   async history(id: number, page = 1) {
     const [existing] = await this.db.select({ id: clients.id }).from(clients).where(eq(clients.id, id)).limit(1);
     if (!existing) throw new NotFoundException(`Client ${id} not found`);
+    return this.historyPage(eq(clientActivityLog.clientId, id), page);
+  }
+
+  /** One deal's entries, latest first. The caller checks that the user may see the deal. */
+  dealHistory(dealId: number, page = 1) {
+    return this.historyPage(eq(clientActivityLog.dealId, dealId), page);
+  }
+
+  private async historyPage(where: SQL, rawPage: number) {
     const pageSize = 20;
-    const offset = (Math.max(1, Number(page) || 1) - 1) * pageSize;
+    const page = Math.max(1, Number(rawPage) || 1);
     const rows = await this.db
       .select({
         id: clientActivityLog.id,
+        dealId: clientActivityLog.dealId,
         action: clientActivityLog.action,
         meta: clientActivityLog.meta,
         createdAt: clientActivityLog.createdAt,
-        actor: { id: users.id, username: users.username },
+        actorId: clientActivityLog.actorId,
+        actorName: sql<string | null>`COALESCE(${users.username}, ${clientActivityLog.actorName})`,
       })
       .from(clientActivityLog)
       .leftJoin(users, eq(users.id, clientActivityLog.actorId))
-      .where(eq(clientActivityLog.clientId, id))
+      .where(where)
       .orderBy(desc(clientActivityLog.createdAt), desc(clientActivityLog.id))
       .limit(pageSize + 1)
-      .offset(offset);
-    const hasMore = rows.length > pageSize;
-    return { items: hasMore ? rows.slice(0, pageSize) : rows, hasMore, page: Math.max(1, Number(page) || 1) };
+      .offset((page - 1) * pageSize);
+    return {
+      items: rows.slice(0, pageSize).map(({ actorId, actorName, ...row }) => ({
+        ...row,
+        actor: actorName ? { id: actorId, username: actorName } : null,
+      })),
+      hasMore: rows.length > pageSize,
+      page,
+    };
   }
 
   async remove(id: number) {

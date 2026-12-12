@@ -18,6 +18,7 @@ import {
   crmPipelineUsers,
   users,
 } from '../schema';
+import { logClientActivities } from '../clients/client-activity';
 import {
   canManagePipeline,
   canManagePipelineUsers,
@@ -433,6 +434,29 @@ export class CrmService {
       let unassignedCount = 0;
       let ruleChangedTo: string | null = null;
       if (plan.removedIds.length > 0) {
+        const owned = await tx
+          .select({ id: crmDeals.id, clientId: crmDeals.clientId, ownerId: crmDeals.assignedUserId })
+          .from(crmDeals)
+          .where(and(eq(crmDeals.pipelineId, pipeline.id), inArray(crmDeals.assignedUserId, plan.removedIds)))
+          .for('update');
+        const names = new Map(plan.removed.map((row) => [row.userId, row.username]));
+        await logClientActivities(
+          tx,
+          owned.map((deal) => ({
+            clientId: deal.clientId,
+            dealId: deal.id,
+            actorId: user.id,
+            action: 'assignment_changed' as const,
+            meta: {
+              pipelineId: pipeline.id,
+              pipelineName: pipeline.name,
+              fromUserId: deal.ownerId,
+              fromUsername: deal.ownerId ? (names.get(deal.ownerId) ?? null) : null,
+              toUserId: null,
+              reason: 'access_removed' as const,
+            },
+          })),
+        );
         // Unassign first: the composite FK to crm_pipeline_users is RESTRICT.
         const cleared = await tx
           .update(crmDeals)
@@ -515,16 +539,37 @@ export class CrmService {
 
     return this.db.transaction(async (tx) => {
       const [locked] = await tx
-        .select({ id: crmPipelines.id })
+        .select({ id: crmPipelines.id, name: crmPipelines.name })
         .from(crmPipelines)
         .where(eq(crmPipelines.id, pipelineId))
         .for('update');
       if (!locked) throw new NotFoundException('Pipeline not found.');
+      const stages = await tx
+        .select({ id: crmPipelineStages.id, name: crmPipelineStages.name })
+        .from(crmPipelineStages)
+        .where(eq(crmPipelineStages.pipelineId, pipelineId));
+      const stageNames = new Map(stages.map(({ id, name }) => [id, name]));
 
       const removedDeals = await tx
         .delete(crmDeals)
         .where(eq(crmDeals.pipelineId, pipelineId))
-        .returning({ id: crmDeals.id });
+        .returning({ id: crmDeals.id, clientId: crmDeals.clientId, stageId: crmDeals.stageId });
+      await logClientActivities(
+        tx,
+        removedDeals.map((deal) => ({
+          clientId: deal.clientId,
+          dealId: deal.id,
+          actorId: user.id,
+          action: 'removed_from_pipeline' as const,
+          meta: {
+            pipelineId,
+            pipelineName: locked.name,
+            stageId: deal.stageId,
+            stageName: stageNames.get(deal.stageId) ?? null,
+            reason: 'pipeline_deleted' as const,
+          },
+        })),
+      );
 
       // Stages and crm_pipeline_users rows cascade from the pipeline.
       await tx.delete(crmPipelines).where(eq(crmPipelines.id, pipelineId));

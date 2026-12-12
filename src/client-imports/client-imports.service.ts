@@ -8,7 +8,8 @@ import {
 import { and, desc, eq, exists, ne, or, sql } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDb } from '../database.module';
 import { clientImports, clients } from '../schema';
-import { ClientsService, logClientActivities } from '../clients/clients.service';
+import { logClientActivities } from '../clients/client-activity';
+import { ClientsService } from '../clients/clients.service';
 import { CreateClientImportDto } from './dto/create-client-import.dto';
 import { AppendClientImportBatchDto } from './dto/append-client-import-batch.dto';
 

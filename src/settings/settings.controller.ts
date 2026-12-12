@@ -23,6 +23,7 @@ import { DRIZZLE, DrizzleDb } from '../database.module';
 import { access, accessItems, crmDeals, crmPipelines, NewUserRow, UserRow, users } from '../schema';
 import { UsersService } from '../users/users.service';
 import type { AuthUser } from '../auth/auth.service';
+import { logClientActivities } from '../clients/client-activity';
 import { logPipelineActivities, PipelineActivityEntry } from '../crm/pipeline-activity';
 import { CheckUserAvailabilityDto } from './dto/check-user-availability.dto';
 import { CreateUserDto } from './dto/create-user.dto';
@@ -216,6 +217,33 @@ export class SettingsController {
           .from(crmDeals)
           .where(eq(crmDeals.assignedUserId, id))
           .groupBy(crmDeals.pipelineId);
+        const ownedDeals = await tx
+          .select({
+            id: crmDeals.id,
+            clientId: crmDeals.clientId,
+            pipelineId: crmDeals.pipelineId,
+            pipelineName: crmPipelines.name,
+          })
+          .from(crmDeals)
+          .innerJoin(crmPipelines, eq(crmPipelines.id, crmDeals.pipelineId))
+          .where(eq(crmDeals.assignedUserId, id));
+        await logClientActivities(
+          tx,
+          ownedDeals.map((deal) => ({
+            clientId: deal.clientId,
+            dealId: deal.id,
+            actorId: req.user.id,
+            action: 'assignment_changed' as const,
+            meta: {
+              pipelineId: deal.pipelineId,
+              pipelineName: deal.pipelineName,
+              fromUserId: id,
+              fromUsername: existing.username,
+              toUserId: null,
+              reason: 'user_deleted' as const,
+            },
+          })),
+        );
         // Their deals become unassigned, so nothing records how they were assigned any more.
         await tx
           .update(crmDeals)
