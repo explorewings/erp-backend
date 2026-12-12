@@ -43,11 +43,11 @@ _Split out of [`crm-plan.md`](crm-plan.md) on 2026-11-15. This file is the singl
 - D1.8 — **Eligible owners** = pipeline members ∪ pipeline creator, active, with `menu:crm`, **excluding super roles**. Superadmin/superuser see every pipeline and configure assignment but never own deals and never sit in an access list (migration `0025`). Every rule, tool and the deal drawer picks only from eligible owners.
 - D1.9 — **One engine** (`CrmAssignmentService.pickOwners`): the rule path (`chooseAssignees` → pipeline's method) and the tools (explicit method/user) share it.
 - D1.10 — **No locks.** The rule can change at any time; several sources may coexist in one pipeline (each card shows only its own). _(A "one bulk rule at a time" lock was built and removed on 2026-11-14 — see history.)_
-- D1.11 — Saving the rule and every tool are **super roles only** (`403`); the overview is readable by anyone who can see the pipeline (`404` otherwise). Per-role rights come later from Settings → Permissions.
+- D1.11 — Saving the rule and every tool and the overview are for **pipeline managers only** — super roles and admins on the pipeline (`403`; `404` when the pipeline is hidden).
 - D1.12 — **Future (not built):** a pipeline filter such as *"Do not assign deals to admins"*. Undecided.
 - D1.13 — WI-1 itself writes no logs. A history of every drawer action is **WI-1b** (pipeline assignment history, `crm-plan.md`); client/deal logs are WI-4.
 
-**Open questions that affect assignment** (tracked in `crm-plan.md` Part 5): **Q15** — should staff see only the deals they own? **Q16** — what happens to the deals of a user who is deactivated or loses CRM access?
+**Open questions that affect assignment** (tracked in `crm-plan.md` Part 5): **Q15** and **Q16** were decided on 2026-12-12; only losing CRM menu access is still open.
 
 ### Schema
 - `0022_crm_assignment_rules.sql` — `creator_manual` → `creator`, default `creator`; partial index on unassigned deals.
@@ -76,9 +76,9 @@ unassignBySource(pipelineId, source, ownerId, user)        // tool: ≤ 100 deal
 | Method | Path | Who | Body → Response |
 |---|---|---|---|
 | GET | `/crm/pipelines/:id/assignment` | pipeline viewers | → `{ pipelineId, method, total, assigned, unassigned, assignedBySource: { round_robin, single_user, creator, manual, unknown }, users: [{ userId, username, role, dealCount }], singleUserId, singleUsername, singleUserEligible, singleUserOwners, roundRobinOwners, chunkSize }` — `*Owners` = `[{ userId, username, dealCount, eligible }]`, including owners who lost access |
-| PATCH | `/crm/pipelines/:id/deal-assignment` | super roles | `{ method, userId? }` (`userId` for `single_user`) → overview. Rule only. |
-| POST | `/crm/pipelines/:id/assignments/distribute` | super roles | `{ method: 'round_robin' \| 'single_user', userId? }` → `{ method, assignedCount, remaining, assignments }`. Never reads or changes the rule. |
-| POST | `/crm/pipelines/:id/assignments/unassign` | super roles | `{ source?, userId?, runId? }` — `source` required unless `userId` is given; `userId` without `source` = all of that user's deals → `{ source, userId, unassignedCount, remaining }` |
+| PATCH | `/crm/pipelines/:id/deal-assignment` | managers | `{ method, userId? }` (`userId` for `single_user`) → overview. Rule only. |
+| POST | `/crm/pipelines/:id/assignments/distribute` | managers | `{ method: 'round_robin' \| 'single_user', userId? }` → `{ method, assignedCount, remaining, assignments }`. Never reads or changes the rule. |
+| POST | `/crm/pipelines/:id/assignments/unassign` | managers | `{ source?, userId?, runId? }` — `source` required unless `userId` is given; `userId` without `source` = all of that user's deals → `{ source, userId, unassignedCount, remaining }` |
 
 - Each tool call is one short transaction: lock the pipeline row, lock the chunk (`FOR UPDATE`, oldest first), write. The client loops until `remaining = 0`; `assignedCount = 0` with `remaining > 0` = nobody can receive them (readable error).
 - Writers of `assignment_source`: Add deal / bulk add → the rule (when an owner is picked); distribute → its `method`; deal drawer → `manual`; every unassign (drawer, tools, access-list removal, user delete) → `NULL`.
@@ -92,7 +92,7 @@ unassignBySource(pipelineId, source, ownerId, user)        // tool: ≤ 100 deal
 - **Round robin** card (expandable): each user's round-robin deal count + bar + **Unassign** (progress under the row); **Share N deals**; footer with the summary and **Revert round robin**.
 - **Single user** card (expandable): collapsible user list (total deals per user, *(Gets new deals)* on the target, *No access* badge, **Unassign** per row with progress under it). Picking a user offers **Give N deals to X** and **Use for new deals**.
 - **Creator** / **Manual** cards: description only (no tools, not expandable).
-- Non-super roles see everything read-only.
+- Only pipeline managers can open the drawer.
 
 `api.js`: `fetchCrmAssignmentOverview`, `saveCrmAssignmentRule(token, id, method, userId?)`, `distributeCrmUnassignedDeals(token, id, method, userId?)`, `unassignCrmDealsBySource(token, id, source, userId?)`.
 
@@ -106,7 +106,7 @@ unassignBySource(pipelineId, source, ownerId, user)        // tool: ≤ 100 deal
 - [ ] No super role appears as an owner option anywhere (rules, tools, deal drawer, Add user, create-pipeline list); adding one via the API → `400`.
 - [ ] Removing a user in Access users with deals shows the unassign popup; removing the single-user target switches the rule to Manual.
 - [ ] The drawer cannot be closed while a tool is running (toast shown).
-- [ ] Non-super roles see the tab read-only and get `403` from every write endpoint.
+- [ ] Non-managers have no Assign users card and get `403` from every endpoint.
 
 ### Definition of done
 ✅ backend type-check / build · ✅ migrations `0022`–`0025` applied · ✅ frontend build + `npx oxlint` (no errors) · ⬜ checklist above verified manually.

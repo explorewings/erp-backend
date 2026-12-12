@@ -359,9 +359,9 @@ export class CrmAssignmentService {
     return rows.map((row) => ({ ...row, eligible: eligibleIds.includes(row.userId) }));
   }
 
-  /** Rule, deal totals and per-user load for the Deal assign tab. Any viewer. */
+  /** Rule, deal totals and per-user load for the Deal assign tab. Managers only. */
   async getOverview(pipelineId: number, user: CrmUser) {
-    await this.pipelines.getVisiblePipeline(pipelineId, user);
+    await this.pipelines.getManageablePipeline(pipelineId, user);
     return this.db.transaction(async (tx) => {
       const [pipeline] = await tx.select().from(crmPipelines).where(eq(crmPipelines.id, pipelineId));
       if (!pipeline) throw new NotFoundException('Pipeline not found.');
@@ -373,7 +373,7 @@ export class CrmAssignmentService {
 
   /**
    * Saves the pipeline's rule; new deals follow it from then on.
-   * Super roles only (enforced by the controller). 'single_user' needs a
+   * Pipeline managers only. 'single_user' needs a
    * `userId` who is an eligible member of the pipeline (`400`).
    */
   async updateRule(
@@ -382,7 +382,7 @@ export class CrmAssignmentService {
     userId: string | undefined,
     user: CrmUser,
   ) {
-    await this.pipelines.getVisiblePipeline(pipelineId, user);
+    await this.pipelines.getManageablePipeline(pipelineId, user);
 
     return this.db.transaction(async (tx) => {
       const pipeline = await this.lockPipeline(tx, pipelineId);
@@ -440,7 +440,7 @@ export class CrmAssignmentService {
    * unassigned deals (oldest first) by `method`, independent of the pipeline's
    * rule for new deals. round_robin shares them among eligible users;
    * single_user gives them all to `targetUserId`. The client calls it
-   * repeatedly until `remaining` is 0. Super roles only (controller).
+   * repeatedly until `remaining` is 0. Pipeline managers only.
    */
   async distributeUnassigned(
     pipelineId: number,
@@ -449,7 +449,7 @@ export class CrmAssignmentService {
     user: CrmUser,
     runId?: string,
   ) {
-    await this.pipelines.getVisiblePipeline(pipelineId, user);
+    await this.pipelines.getManageablePipeline(pipelineId, user);
 
     return this.db.transaction(async (tx) => {
       const pipeline = await this.lockPipeline(tx, pipelineId);
@@ -545,7 +545,7 @@ export class CrmAssignmentService {
   /**
    * Unassigns up to CRM_DISTRIBUTE_CHUNK_SIZE deals whose current owner was
    * assigned by `source` (e.g. every round robin assignment). The client
-   * calls it repeatedly until `remaining` is 0. Super roles only (controller).
+   * calls it repeatedly until `remaining` is 0. Pipeline managers only.
    */
   async unassignBySource(
     pipelineId: number,
@@ -555,7 +555,7 @@ export class CrmAssignmentService {
     runId?: string,
   ) {
     if (!source && !ownerId) throw new BadRequestException('Choose which assignments to undo.');
-    await this.pipelines.getVisiblePipeline(pipelineId, user);
+    await this.pipelines.getManageablePipeline(pipelineId, user);
 
     return this.db.transaction(async (tx) => {
       const pipeline = await this.lockPipeline(tx, pipelineId);
@@ -634,14 +634,14 @@ export class CrmAssignmentService {
   /**
    * WI-1b: the pipeline's drawer history, newest first. Paged by run, not by
    * row: chunks sharing a run_id are summed into one item and a run is never
-   * split across pages. Any pipeline viewer; 404 when the pipeline is invisible.
+   * split across pages. Pipeline managers; 404 when the pipeline is invisible.
    */
   async listActivity(
     pipelineId: number,
     query: { cursor?: string; limit?: number; action?: CrmPipelineActivityAction[] },
     user: CrmUser,
   ) {
-    await this.pipelines.getVisiblePipeline(pipelineId, user);
+    await this.pipelines.getManageablePipeline(pipelineId, user);
     const limit = query.limit ?? ACTIVITY_PAGE_SIZE;
     const after = query.cursor ? decodeActivityCursor(query.cursor) : null;
     const a = crmPipelineActivity;

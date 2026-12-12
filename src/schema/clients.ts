@@ -1,4 +1,4 @@
-import { check, index, integer, jsonb, pgTable, serial, text, timestamp, uuid } from 'drizzle-orm/pg-core';
+import { check, index, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { clientImports } from './client-imports';
 import { users } from './users';
@@ -29,6 +29,13 @@ export const clients = pgTable(
     sourceValid: check('clients_source_valid', sql`${table.source} IN ('manual', 'imported')`),
     importIdIdx: index('clients_import_id_idx').on(table.importId),
     createdByIdx: index('clients_created_by_idx').on(table.createdBy),
+    /** One person, one client: same email (any case) or same phone digits. */
+    emailUniqueIdx: uniqueIndex('clients_email_key_unique_idx').on(
+      sql`(NULLIF(LOWER(BTRIM(${table.email})), ''))`,
+    ),
+    phoneUniqueIdx: uniqueIndex('clients_phone_key_unique_idx').on(
+      sql`(NULLIF(REGEXP_REPLACE(${table.phoneNumber}, '[^0-9]', '', 'g'), ''))`,
+    ),
   }),
 );
 

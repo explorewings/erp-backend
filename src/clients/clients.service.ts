@@ -1,7 +1,8 @@
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { and, desc, eq, ilike, inArray, or, sql, SQL } from 'drizzle-orm';
+import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { and, desc, eq, ilike, inArray, ne, or, sql, SQL } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDb } from '../database.module';
 import { clientActivityLog, clientImports, clients, users } from '../schema';
+import { isUniqueViolation } from '../crm/db-errors';
 import { logClientActivity } from './client-activity';
 import { CreateClientDto } from './dto/create-client.dto';
 
@@ -21,6 +22,22 @@ const clientWithProvenance = {
   updatedAt: clients.updatedAt,
 };
 
+type DbOrTx = DrizzleDb | Parameters<Parameters<DrizzleDb['transaction']>[0]>[0];
+type Contact = { email: string | null; phoneNumber: string | null };
+
+/**
+ * One person is one client: two clients are the same when they share an email
+ * (ignoring case) or a phone number (digits only). These expressions are the
+ * unique indexes of migration 0028; `contactKeys` is the same rule in code.
+ */
+const emailKey = sql`NULLIF(LOWER(BTRIM(${clients.email})), '')`;
+const phoneKey = sql`NULLIF(REGEXP_REPLACE(${clients.phoneNumber}, '[^0-9]', '', 'g'), '')`;
+
+const contactKeys = ({ email, phoneNumber }: Contact) => ({
+  email: email?.trim().toLowerCase() || null,
+  phone: phoneNumber?.replace(/[^0-9]/g, '') || null,
+});
+
 @Injectable()
 export class ClientsService {
   constructor(@Inject(DRIZZLE) private readonly db: DrizzleDb) {}
@@ -28,7 +45,8 @@ export class ClientsService {
   async list(params: { search?: string; page?: number; pageSize?: number; importId?: number }) {
     const page = Math.max(1, Number(params.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(params.pageSize) || 100));
-    const term = params.search?.trim();
+    // `%` and `_` typed by the user are literal.
+    const term = params.search?.trim().replace(/[\\%_]/g, (char) => `\\${char}`);
     const searchFilter = term
       ? or(
           ilike(clients.name, `%${term}%`),
@@ -62,14 +80,90 @@ export class ClientsService {
 
   async create(dto: CreateClientDto, actorId?: string | null) {
     return this.db.transaction(async (tx) => {
-      const [created] = await tx
-        .insert(clients)
-        .values({ ...this.normalizeClientInput(dto), source: 'manual', createdBy: actorId ?? null })
-        .returning();
-      if (!created) throw new Error('Unable to create client.');
+      const created = await this.findOrCreate(tx, this.normalizeClientInput(dto), actorId);
+      if (!created.created) this.throwDuplicate(created);
       await logClientActivity(tx, { clientId: created.id, actorId, action: 'created', meta: { source: 'manual' } });
       return this.withProvenance(tx, created.id);
     });
+  }
+
+  /** The oldest client with this email or phone, if any; an email match wins. */
+  private async findDuplicate(db: DbOrTx, contact: Contact, excludeId?: number) {
+    const keys = contactKeys(contact);
+    const sameEmail = keys.email ? sql`${emailKey} = ${keys.email}` : undefined;
+    const samePhone = keys.phone ? sql`${phoneKey} = ${keys.phone}` : undefined;
+    if (!sameEmail && !samePhone) return null;
+    const rows = await db
+      .select({ id: clients.id, name: clients.name, email: clients.email, phoneNumber: clients.phoneNumber })
+      .from(clients)
+      .where(and(or(sameEmail, samePhone), excludeId ? ne(clients.id, excludeId) : undefined))
+      .orderBy(clients.id);
+    const byEmail = rows.find((row) => keys.email && contactKeys(row).email === keys.email);
+    const match = byEmail ?? rows[0];
+    return match ? { id: match.id, name: match.name, matchedOn: byEmail ? ('email' as const) : ('phone' as const) } : null;
+  }
+
+  private throwDuplicate({ name, matchedOn }: { name: string; matchedOn: 'email' | 'phone' }): never {
+    throw new ConflictException(
+      `A client with this ${matchedOn === 'email' ? 'email' : 'phone number'} already exists: ${name}.`,
+    );
+  }
+
+  /** The client with this email or phone, or a new one. The caller logs a new client. */
+  async findOrCreate(
+    tx: DbOrTx,
+    input: ReturnType<ClientsService['normalizeClientInput']>,
+    actorId?: string | null,
+  ): Promise<{ id: number; created: true } | { id: number; created: false; name: string; matchedOn: 'email' | 'phone' }> {
+    const existing = await this.findDuplicate(tx, input);
+    if (existing) return { ...existing, created: false };
+    const [created] = await tx
+      .insert(clients)
+      .values({ ...input, source: 'manual', createdBy: actorId ?? null })
+      .onConflictDoNothing()
+      .returning({ id: clients.id });
+    if (created) return { id: created.id, created: true };
+    // Someone else added the same person a moment ago.
+    const added = await this.findDuplicate(tx, input);
+    if (!added) throw new Error('Unable to create client.');
+    return { ...added, created: false };
+  }
+
+  /**
+   * Inserts imported rows in one statement, leaving out people who are already
+   * clients or appear twice in `rows`. Returns the new clients' ids.
+   */
+  async insertNew(tx: DbOrTx, rows: (typeof clients.$inferInsert)[]) {
+    const keyed = rows.map((row) => ({
+      row,
+      keys: contactKeys({ email: row.email ?? null, phoneNumber: row.phoneNumber ?? null }),
+    }));
+    const emails = keyed.flatMap(({ keys }) => keys.email ?? []);
+    const phones = keyed.flatMap(({ keys }) => keys.phone ?? []);
+    const matches = [
+      ...(emails.length ? [inArray(emailKey, emails)] : []),
+      ...(phones.length ? [inArray(phoneKey, phones)] : []),
+    ];
+    const known = matches.length
+      ? await tx
+          .select({ email: clients.email, phoneNumber: clients.phoneNumber })
+          .from(clients)
+          .where(or(...matches))
+      : [];
+    const seenEmails = new Set(known.map((row) => contactKeys(row).email));
+    const seenPhones = new Set(known.map((row) => contactKeys(row).phone));
+    const fresh = keyed.filter(({ keys }) => {
+      if ((keys.email && seenEmails.has(keys.email)) || (keys.phone && seenPhones.has(keys.phone))) return false;
+      seenEmails.add(keys.email);
+      seenPhones.add(keys.phone);
+      return true;
+    });
+    if (fresh.length === 0) return [];
+    return tx
+      .insert(clients)
+      .values(fresh.map(({ row }) => row))
+      .onConflictDoNothing()
+      .returning({ id: clients.id });
   }
 
   async update(id: number, dto: CreateClientDto, actorId?: string | null) {
@@ -86,11 +180,21 @@ export class ClientsService {
         oldKeys.size !== newKeys.size ||
         [...newKeys].some((key) => (existing.customFields || {})[key] !== input.customFields[key]);
       if (customChanged) changedFields.push('customFields');
+      if (changedFields.includes('email') || changedFields.includes('phoneNumber')) {
+        const duplicate = await this.findDuplicate(tx, input, id);
+        if (duplicate) this.throwDuplicate(duplicate);
+      }
       const [updated] = await tx
         .update(clients)
         .set({ ...input, updatedAt: new Date() })
         .where(eq(clients.id, id))
-        .returning();
+        .returning()
+        .catch((error) => {
+          if (isUniqueViolation(error)) {
+            throw new ConflictException('Another client already has this email or phone number.');
+          }
+          throw error;
+        });
       if (!updated) return null;
       if (changedFields.length) {
         await logClientActivity(tx, { clientId: id, actorId, action: 'updated', meta: { changedFields } });

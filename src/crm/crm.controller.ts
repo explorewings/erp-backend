@@ -12,7 +12,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { JwtGuard } from '../auth/guards/jwt.guard';
-import { Roles, RolesGuard } from '../auth/guards/roles.guard';
+import { RolesGuard } from '../auth/guards/roles.guard';
 import { MenuAccess, MenuAccessGuard } from '../access/menu-access.guard';
 import { CreateCrmPipelineDto } from './dto/create-pipeline.dto';
 import { CreateCrmStageDto } from './dto/create-stage.dto';
@@ -41,7 +41,7 @@ export class CrmController {
     return this.crm.createPipeline(dto, req.user);
   }
 
-  /** Rename a pipeline. Superadmin/superuser, the creator, or an admin with access. */
+  /** Rename a pipeline. Managers only, like everything below except where noted. */
   @Patch(':pipelineId')
   renamePipeline(
     @Req() req: AuthedRequest,
@@ -51,7 +51,7 @@ export class CrmController {
     return this.crm.renamePipeline(pipelineId, dto.name, req.user);
   }
 
-  /** The pipeline's access list with user identity. Any viewer may read it. */
+  /** The pipeline's access list with user identity. */
   @Get(':pipelineId/users')
   listPipelineUsers(
     @Req() req: AuthedRequest,
@@ -61,7 +61,6 @@ export class CrmController {
   }
 
   /** What saving this member list would change (removed users' deal counts). */
-  @Roles('superadmin', 'superuser')
   @Post(':pipelineId/users/preview')
   previewPipelineUsers(
     @Req() req: AuthedRequest,
@@ -72,7 +71,6 @@ export class CrmController {
   }
 
   /** Replace the pipeline's member list; removed users' deals become unassigned. */
-  @Roles('superadmin', 'superuser')
   @Put(':pipelineId/users')
   savePipelineUsers(
     @Req() req: AuthedRequest,

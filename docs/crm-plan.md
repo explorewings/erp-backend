@@ -1,6 +1,6 @@
 # CRM Module — Product Spec & Work Plan
 
-_Last updated: 2026-12-12 · WI-4 deal history + remarks built · Infynix OS multi-tenant CRM comparison added (tenant-specific behavior excluded; Q19 opened for Access users handover) · deal transfer split into [`crm-deal-transfer.md`](crm-deal-transfer.md); Move N+1 fixed; board paged per stage (100) · WI-1 built (rule for new deals — round robin / single user / creator / manual — separate from bulk tools (share, give, unassign, revert); assignment source per deal; super roles excluded from ownership and access lists) · WI-1b built (pipeline assignment history + **History** tab) · Q15 decided → **WI-1c** (deal visibility by drawer access; ships with Settings → Permissions) · **WI-2/WI-3 implemented** (bulk + single-deal transfer, board Select actions, card-menu actions, and bulk deletion) · next: manual acceptance for WI-1 / WI-1b / WI-2 / WI-3, WI-4 · manual acceptance checks are still pending_
+_Last updated: 2026-12-12 · **WI-1c built** (pipeline admins manage, everyone else works on their own deals) · clients unique by email / phone · deactivating a user unassigns their deals · WI-4 deal history + remarks built · Infynix OS multi-tenant CRM comparison added (tenant-specific behavior excluded; Q19 opened for Access users handover) · deal transfer split into [`crm-deal-transfer.md`](crm-deal-transfer.md); Move N+1 fixed; board paged per stage (100) · WI-1 built (rule for new deals — round robin / single user / creator / manual — separate from bulk tools (share, give, unassign, revert); assignment source per deal; super roles excluded from ownership and access lists) · WI-1b built (pipeline assignment history + **History** tab) · **WI-2/WI-3 implemented** (bulk + single-deal transfer, board Select actions, card-menu actions, and bulk deletion) · next: manual acceptance for WI-1 / WI-1b / WI-2 / WI-3, WI-4 · manual acceptance checks are still pending_
 
 > **How to use this document.** Part 1 is the product contract (rules that must not change). Part 2 is the inventory of what already exists. Part 3 contains the **work items** — each one is self-contained: goal, decisions, exact file/endpoint changes, acceptance criteria, and definition of done. Pick a work item, hand it to an implementer, and they should need nothing else from this file.
 >
@@ -50,22 +50,23 @@ clients (canonical identity)
 | Area | Who | Notes |
 |---|---|---|
 | See pipelines | superadmin/superuser: all. Others: created-by-me or in `crm_pipeline_users` | `CrmService.getVisiblePipeline`; invisible pipeline → `404` (existence never leaks) |
-| Deals (list/create/assign/move) | **today:** anyone who can see the pipeline. **From WI-1c:** super roles + assignment managers see every deal and can add under any rule; other admins/staff see only deals **assigned to them** and may add only under the Creator rule | same rule as viewing; see the amendment under this table |
+| **Pipeline manager** | superadmin/superuser (any pipeline) · **admins on the pipeline** (creator or access list) · staff never, even for a pipeline they created | `canManagePipeline` in `crm-access.ts` is the single check; the API returns it as `canManage` per pipeline |
+| Deals (see / move / remove / history) | managers: every deal. Everyone else: only deals **assigned to them** | a hidden deal → `404`, exactly like a missing one |
+| Add deals | managers: under any rule. Everyone else: only under the **Creator** rule | `canAddDeals` per pipeline; otherwise `403` |
 | Deal owner eligibility | active user **and** CRM menu access **and** pipeline member (or the pipeline creator) **and not a super role** | `CrmAssignmentService.eligibleAssignees` (D1.8) |
-| Rename/delete a pipeline | superadmin/superuser (any) · creator (own) · admin (only granted) · staff never | visible-not-manageable → `403` |
-| Edit pipeline access (Access users → Edit → Save) | superadmin/superuser **for now** | super roles themselves are never listed; a Permissions-menu item will govern it later |
-| Set the rule for new deals, bulk tools (share / give / unassign / revert), move/copy deals (single + bulk) — WI-1–WI-3 | superadmin/superuser **for now** | per-action grants for other roles come later from **Settings → Permissions** |
-| Create a pipeline | any authenticated user **(open question)** | |
+| Rename/delete a pipeline, its stages, deal owners | managers | visible-not-manageable → `403` |
+| Pipeline access (Access users → Edit → Save) | managers | super roles are never listed; only users with CRM access can be added; nobody can remove themselves (`400`) |
+| Rule for new deals, bulk tools, pipeline history, move / add deals to another pipeline | managers; for move / add, managers of **both** pipelines | |
+| Create a pipeline | superadmin/superuser and admins | staff → `403` |
 | Create a client | any signed-in user | editing/deleting clients stays superadmin/superuser |
 
-> **Amendment — 2026-11-17 (Q15 → WI-1c).** This table records the contract **as enforced today**. WI-1c changes the *Deals* row when it ships (together with Settings → Permissions, after WI-2/WI-3): deal visibility and the right to add become functions of **assignment-drawer access**, not of pipeline membership. Until then every pipeline member sees every deal — **do not roll CRM out to staff before WI-1c lands.**
 
 ## 1.4 Deletion behavior
 
 - **Pipeline delete** — impact preview first (`stageCount`, `dealCount`), then one transaction: lock pipeline → delete deals → delete pipeline (stages + access rows cascade). Clients survive.
 - **Stage delete** — `400` if it is the pipeline's last stage; `409` if it still has deals.
-- **Client delete** — cascade removes the client's deals everywhere. Pending feature: an impact preview (`POST /clients/crm-impact`) showing total deals and an **"Active in X pipelines"** badge (counts all pipelines the user cannot see, all stages). If the preview fails, block confirmation.
-- **User delete** — unassigns their deals (`assigned_user_id` and `assignment_source` cleared); a pipeline whose single-user target they were switches to `manual`; `created_by` becomes `NULL`. Super roles cannot be deleted.
+- **Client delete** — cascade removes the client's deals everywhere. The confirmation says the deals and history go too. Pending feature: an impact preview (`POST /clients/crm-impact`) showing total deals and an **"Active in X pipelines"** badge (counts all pipelines the user cannot see, all stages). If the preview fails, block confirmation.
+- **User delete or deactivate** — `releaseUserDeals` unassigns their deals in every pipeline (`assigned_user_id` and `assignment_source` cleared) and logs it; a pipeline whose single-user target they were switches to `manual`. The confirmation shows the count (`GET /settings/users/:id/deal-count`). Activating a user again does not give the deals back. On delete, `created_by` becomes `NULL`. Super roles cannot be deleted.
 - A failed impact preview always blocks confirmation (never show an empty result).
 
 ## 1.5 UI rules that apply everywhere
@@ -101,19 +102,19 @@ Base controller: `erpnestbackend/src/crm/`. Guarded by `JwtGuard`, `MenuAccessGu
 
 | Method | Path | Service | Notes |
 |---|---|---|---|
-| GET | `/crm/pipelines` | `CrmService` | visible pipelines with `stages`, `allowedUserIds`, `dealCount` |
+| GET | `/crm/pipelines` | `CrmService` | visible pipelines with `stages`, `canManage`, `canAddDeals`, `allowedUserIds` (empty for non-managers), `dealCount` (own deals only for non-managers) |
 | POST | `/crm/pipelines` | `CrmService` | `{ name, stages[], allowedUserIds? }` (templates exist only in the frontend wizard; there is no `template` field and the validation pipe strips unknown fields); trims, rejects blank name/no stages/duplicate stage names (any case)/unknown or inactive users (`400`); one transaction; unique violation → `409` |
 | PATCH | `/crm/pipelines/:id` | `CrmService` | rename `{ name }` |
 | DELETE | `/crm/pipelines/:id` | `CrmService` | deletes deals first, same transaction → `{ id, deletedDeals }` |
 | GET | `/crm/pipelines/:id/delete-impact` | `CrmService` | `{ dealCount, stageCount }` |
 | GET | `/crm/pipelines/:id/assignment` | `CrmAssignmentService` | rule, totals, counts per source, per-user owners (WI-1) |
-| GET | `/crm/pipelines/:id/activity` | `CrmAssignmentService` | pipeline assignment history (WI-1b) — newest first, **paged by runs**, `?cursor=&limit=1–50&action=` (comma-separated), read-only, pipeline viewers; `404` when invisible |
-| PATCH | `/crm/pipelines/:id/deal-assignment` | `CrmAssignmentService` | `{ method, userId? }` — the rule for **new** deals (`userId` for `single_user`); super roles only |
-| POST | `/crm/pipelines/:id/assignments/distribute` | `CrmAssignmentService` | tool: `{ method, userId? }` assigns ≤ 100 unassigned deals; never touches the rule; super roles only |
-| POST | `/crm/pipelines/:id/assignments/unassign` | `CrmAssignmentService` | tool: `{ source, userId? }` unassigns ≤ 100 deals of that source (optionally one owner); super roles only |
+| GET | `/crm/pipelines/:id/activity` | `CrmAssignmentService` | pipeline assignment history (WI-1b) — newest first, **paged by runs**, `?cursor=&limit=1–50&action=` (comma-separated), read-only, managers; `404` when invisible |
+| PATCH | `/crm/pipelines/:id/deal-assignment` | `CrmAssignmentService` | `{ method, userId? }` — the rule for **new** deals (`userId` for `single_user`); managers only |
+| POST | `/crm/pipelines/:id/assignments/distribute` | `CrmAssignmentService` | tool: `{ method, userId? }` assigns ≤ 100 unassigned deals; never touches the rule; managers only |
+| POST | `/crm/pipelines/:id/assignments/unassign` | `CrmAssignmentService` | tool: `{ source, userId? }` unassigns ≤ 100 deals of that source (optionally one owner); managers only |
 | GET | `/crm/pipelines/:id/users` | `CrmService` | members + user identity (`id`, `username`, `role`, `status`) |
-| POST | `/crm/pipelines/:id/users/preview` | `CrmService` | `{ userIds }` (the full desired list) → `{ added, removed: [{ userId, username, dealCount }], dealsToUnassign, singleUserRemoved }` — super roles only |
-| PUT | `/crm/pipelines/:id/users` | `CrmService` | `{ userIds, confirmUnassign }` — replaces the member list in one transaction; creator always kept; removed users' deals are unassigned (`409` without `confirmUnassign`); removing the single-user target switches the rule to `manual` — super roles only. The old single `POST` / `DELETE …/users/:userId` were removed on 2026-11-14 |
+| POST | `/crm/pipelines/:id/users/preview` | `CrmService` | `{ userIds }` (the full desired list) → `{ added, removed: [{ userId, username, dealCount }], dealsToUnassign, singleUserRemoved }` — managers only |
+| PUT | `/crm/pipelines/:id/users` | `CrmService` | `{ userIds, confirmUnassign }` — replaces the member list in one transaction; creator always kept; removed users' deals are unassigned (`409` without `confirmUnassign`); removing the single-user target switches the rule to `manual` — managers only. The old single `POST` / `DELETE …/users/:userId` were removed on 2026-11-14 |
 | POST | `/crm/pipelines/:id/stages` | `CrmService` | `{ name }`; appended last |
 | PATCH | `/crm/pipelines/:id/stages/:stageId` | `CrmService` | rename |
 | DELETE | `/crm/pipelines/:id/stages/:stageId` | `CrmService` | last stage `400`, stage with deals `409` |
@@ -123,15 +124,15 @@ Base controller: `erpnestbackend/src/crm/`. Guarded by `JwtGuard`, `MenuAccessGu
 | GET | `/crm/pipelines/:id/stages/:stageId/deals` | `CrmDealsService` | next 100 of one stage, `?cursor=&q=` — keyset on `(created_at, id)` with full timestamp precision; invalid cursor → `400` |
 | GET | `/crm/pipelines/:id/deal-ids` | `CrmDealsService` | `?stageIds=1,2` (1–100) → `{ ids }` — every deal in those stages (Deal transfer, D2.11) |
 | GET | `/crm/pipelines/:id/assignees` | `CrmDealsService` | eligible owners |
-| GET | `/crm/users/eligible` | `CrmDealsService` | active non-super users with CRM menu access (create-pipeline wizard) |
-| POST | `/crm/pipelines/:id/deals` | `CrmDealsService` | `{ client: {...} }` — client + deal in one transaction, first stage, auto-assigned |
+| GET | `/crm/users/eligible` | `CrmDealsService` | active non-super users with CRM menu access (create-pipeline wizard, Access users); admins and super roles |
+| POST | `/crm/pipelines/:id/deals` | `CrmDealsService` | `{ client: {...} }` — client + deal in one transaction, first stage, auto-assigned. A client with the same email or phone is reused (`existingClient: true`); already in the pipeline → `409` |
 | POST | `/crm/pipelines/:id/deals/existing/bulk` | `CrmDealsService` | `{ clientIds }` (1–100) → `{ addedCount, alreadyInPipelineCount, missingCount }` |
-| POST | `/crm/deals/transfer` | `CrmDealsService` | bulk **move / copy** (1–100 deal ids, all from one source pipeline) → `{ mode, counts, skippedDuplicates, missingCount, unassignedCount, deals }`; super roles only (WI-2/WI-3) |
-| POST | `/crm/deals/:dealId/transfer` | `CrmDealsService` | single **move / add**; assignment always follows the target pipeline's rule; super roles only (WI-2/WI-3) |
+| POST | `/crm/deals/transfer` | `CrmDealsService` | bulk **move / copy** (1–100 deal ids, all from one source pipeline) → `{ mode, counts, skippedDuplicates, missingCount, unassignedCount, deals }`; managers only (WI-2/WI-3) |
+| POST | `/crm/deals/:dealId/transfer` | `CrmDealsService` | single **move / add**; assignment always follows the target pipeline's rule; managers only (WI-2/WI-3) |
 | POST | `/crm/deals/delete` | `CrmDealsService` | `{ pipelineId, dealIds }` (1–100) → `{ deletedCount, missingCount }`; deletes deals only within the visible pipeline, never clients |
 | PATCH | `/crm/deals/:dealId` | `CrmDealsService` | `{ stageId }` — stage must belong to the pipeline (`400`) |
 | DELETE | `/crm/deals/:dealId` | `CrmDealsService` | deletes only the deal; client survives → `{ id, deleted: true }` |
-| PATCH | `/crm/deals/:dealId/assignment` | `CrmDealsService` | `{ assignedUserId: string \| null }` — non-null must be eligible (`400`) |
+| PATCH | `/crm/deals/:dealId/assignment` | `CrmDealsService` | `{ assignedUserId: string \| null }` — non-null must be eligible (`400`); managers only (`403`) |
 
 ### Assignment logic
 
@@ -178,7 +179,7 @@ Shared with Clients: `erpfrontend/src/clients/client-form.js`, `components/clien
 
 ## 2.4 Migrations
 
-`erpnestbackend/src/db/migrations` — 28 files, numbered `0001`–`0027` with `0010` used twice (`0019`–`0021` belong to the Reports module; `0022`–`0025` are WI-1; `0026` is WI-1b; `0027` is WI-4). **Last used is `0027`; take the next free number from the directory.** `0010` is used twice (`0010_calendar_followup_columns.sql`, `0010_drop_redundant_crm_indexes.sql`); the runner sorts by full filename and records each, so both run — **never reuse a number prefix**.
+`erpnestbackend/src/db/migrations` — 29 files, numbered `0001`–`0028` with `0010` used twice (`0019`–`0021` belong to the Reports module; `0022`–`0025` are WI-1; `0026` is WI-1b; `0027` is WI-4; `0028` makes clients unique by email / phone). **Last used is `0028`; take the next free number from the directory.** `0010` is used twice (`0010_calendar_followup_columns.sql`, `0010_drop_redundant_crm_indexes.sql`); the runner sorts by full filename and records each, so both run — **never reuse a number prefix**.
 
 CRM-relevant: `0007_create_crm_tables.sql`, `0008_create_crm_pipeline_users.sql`, `0010_drop_redundant_crm_indexes.sql`, `0014_client_history.sql` (client provenance + `client_activity_log`), `0015_crm_deal_creator.sql` (`created_by` + `added_to_pipeline` action), `0018_crm_deal_assignments.sql` (owners, strategies/cursor, creator backfill, composite owner FK), `0022`–`0025` (WI-1: rules, single user, assignment source, super roles excluded), `0026_crm_pipeline_activity.sql` (WI-1b: pipeline assignment history).
 
@@ -186,17 +187,14 @@ Apply with `npm run db:migrate` in `erpnestbackend`. The runner only moves forwa
 
 ## 2.5 Known issues
 
-- `allowedUserIds` for every visible pipeline is returned to non-admins — decide whether they need it.
-- `GET /settings/users` is superadmin/superuser only; `user-select.jsx` uses it for server-side search (super-role editors only today).
 - Pipeline names are not unique → two pipelines named "Sales" look identical in the selector.
 - Deal search is client-side only (`GET /crm/pipelines/:id/deals/search?q=` does not exist yet).
 - The **Select** (bulk actions) toolbar is not wired.
 - Stage drawer does not show per-stage deal counts.
-- **Permission gaps (server-side, and not hidden in the UI either):** any pipeline member, staff included, can create, rename, reorder and delete **stages** (`crm.service.ts` `createStage`/`renameStage`/`deleteStage`/`reorderStages` call only `getVisiblePipeline`), and **delete or reassign any deal**, including deals owned by someone else (`crm-deals.service.ts` `removeDeal`/`assignDeal`). See Q4. **Deferred:** these stay as they are until Settings → Permissions; new actions (WI-1–WI-3) are super-roles only. See the single **release gate for staff** in Part 3.
-- **Access-list rules are inconsistent:** any CRM user can create a pipeline and grant access to others through `allowedUserIds`, but afterwards only super roles can edit members. Save does not check the target's `menu:crm` grant, so a member may be unable to open CRM and never appears as an eligible owner.
-- **Deactivated users keep their deals and membership**; rules skip them, but their existing deals stay with someone who cannot log in (only round-robin / single-user deals can be cleared per user from Deal assign). Decide: show all their deals for cleanup, or unassign on deactivation.
-- **Deal visibility:** every pipeline member sees every deal in the pipeline, whoever owns it — but only the owner and assignment managers can open its History or add remarks (D4.9). **Decided 2026-11-17 (Q15):** staff will see only the deals assigned to them — see **WI-1c** (ships with Settings → Permissions, after WI-2/WI-3).
 - ~~**Existing deal mutations are not audited.**~~ Fixed by WI-4 (2026-12-12): stage moves, owner changes, pipeline moves, removals and pipeline deletion are all logged. Changes made before that were never recorded.
+- **Losing CRM menu access** does not unassign a user's deals (deactivating or deleting them does); see Q16.
+- A deactivated user's current sign-in keeps working until its token expires: the API does not re-check `status`.
+- Clients access still shows every client and their full History, including deals in pipelines the user cannot open.
 - `fetchCrmUsers` in `crm/api.js` is unused.
 - No notification is sent when a deal is assigned, although the shared notifications module exists (Calendar and Reports use it).
 
@@ -211,7 +209,7 @@ Apply with `npm run db:migrate` in `erpnestbackend`. The runner only moves forwa
 > | — | Single-deal assignment from the deal details drawer | ✅ built (stopping point) |
 > | WI-1 | **Deal assignment**: rule for new deals (round robin · single user · creator · manual) + bulk tools (share · give · unassign · revert) | 🔶 built — automated checks passed, manual acceptance pending |
 > | WI-1b | **Pipeline assignment history** — a log of every Assign users drawer action (rule changes, share/give/unassign/revert runs, access changes) + a **History** tab | 🔶 **built** (2026-11-16) — automated checks passed, manual acceptance pending; sequencing (Q17): before WI-2 |
-> | WI-1c | **Deal visibility by drawer access** — super roles and assignment managers see every deal and can always add; everyone else sees only their assigned deals and can add only under the Creator rule (Q15) | ⬜ **TODO** — decided 2026-11-17; built **with Settings → Permissions, after WI-2/WI-3** (until then every CRM user sees every deal — do not roll out to staff before it ships) |
+> | WI-1c | **Own deals only** — pipeline managers see and control everything in their pipelines; everyone else works on the deals assigned to them | 🔶 **built** (2026-12-12) — automated checks passed, manual acceptance pending |
 > | WI-2 | **Move deals** to another pipeline, single and bulk (the source loses the deal) + the board's **Select** actions | 🔶 implemented — bulk and single flows, Select mode, and card-menu action; manual acceptance pending · spec: [`crm-deal-transfer.md`](crm-deal-transfer.md) |
 > | WI-3 | **Add leads**: add deals to another pipeline, single and bulk (the source keeps the deal) | 🔶 implemented — bulk and single flows, Select mode, and card-menu action; manual acceptance pending · spec: [`crm-deal-transfer.md`](crm-deal-transfer.md) |
 > | WI-4 | **Deal history + remarks**: one client log, shown per client and per deal | 🔶 **built** (2026-12-12) — automated checks passed, manual acceptance pending |
@@ -219,9 +217,9 @@ Apply with `npm run db:migrate` in `erpnestbackend`. The runner only moves forwa
 >
 > WI-2/WI-3 depend on WI-1 (single and bulk transfers use the target pipeline's rule, and every transferred deal records its `assignment_source` when assigned). **Logging is deferred to WI-4**: the full list of events to capture is settled only after assignment, bulk move and bulk add exist. Until then WI-1–WI-3 add **no new log actions and no log tables**; existing writes (`created`, `added_to_pipeline`) keep working unchanged. The sole exception is **WI-1b**'s pipeline-scoped `crm_pipeline_activity`.
 >
-> **Permissions for every new action (WI-1–WI-3): super roles only** (`isSuperRole`, superadmin/superuser) for now. Per-action permissions for other roles will be granted later from **Settings → Permissions**; do not design role rules beyond that check yet.
+> **Permissions:** one check for everything, `canManagePipeline` (§1.3).
 >
-> **Single release gate for staff (referenced from §1.3, §2.5 and WI-1c — stated once here):** CRM must **not** be enabled for admins/staff until **Settings → Permissions** (per-action grants) **and WI-1c** (deal visibility) have shipped. Until then the permission gaps in §2.5 are open and every new action is super-roles-only.
+> **Before staff use the CRM:** apply migration `0028`, and share out the unassigned deals first (staff cannot see unassigned deals).
 
 ---
 
@@ -348,55 +346,29 @@ A partial run appends "(stopped after N)".
 
 ---
 
-## WI-1c — Deal visibility by drawer access (Q15) ⬜ TODO (decided 2026-11-17)
+## WI-1c — Own deals only, pipeline managers 🔶 built (2026-12-12) · automated checks passed, manual acceptance pending
 
-**Timing.** Built together with Settings → Permissions, after WI-2 / WI-3 (move + copy are super roles only, D2.8, so they do not depend on it). Until it ships, admins and staff still see every deal in their pipelines, can add under any rule and can change owners in the deal drawer — keep the CRM to super-role testing until then (the release gate in Part 3).
-
-**Goal.** One capability — **assignment manager** (access to the Assign users drawer) — decides what a user gets on the Kanban board. Pipeline access (Access users) still decides which pipelines a user can open; this decides which **deals** they see inside one and whether they can add.
-
-| Who | Board shows | Add deal (board + Clients → pipeline) | Assign users drawer · change a deal's owner |
+| Who | Board shows | Add deal | Stages · owners · rule and tools · access list · transfer |
 |---|---|---|---|
-| Superadmin / superuser | every deal, with owners (incl. unassigned) | always, under any rule | ✅ |
-| Admin / staff **with** drawer access | every deal, with owners (incl. unassigned) | always, under any rule | ✅ |
-| Admin / staff **without** drawer access | only deals **assigned to them** | only when the pipeline rule is **Creator** (the deal is assigned to them) | ❌ (owner read-only) |
+| Superadmin / superuser | every deal | always | ✅ |
+| Admin on the pipeline | every deal | always | ✅ |
+| Staff on the pipeline | only deals **assigned to them** | only under the **Creator** rule | ❌ |
 
 ### Decisions
-- D1c.1 — `canManageAssignment(user)` is the single check for the drawer, owner changes, full board visibility and adding under any rule. **Today** = `isSuperRole(user.role)`. **Later** (Settings → Permissions) = super role **or** an explicit grant (e.g. access code `crm:assignment`), which the business will give to admins only. Every call site uses the helper, so adding the grant changes one function. _Grant scope (global vs per pipeline) is decided with Settings → Permissions; default global._
-- D1c.2 — Visibility is enforced **server-side**: for non-managers the deal list is filtered to `assigned_user_id = me`; unassigned deals are hidden from them.
-- D1c.3 — Single-deal endpoints (details, stage move, remove, assignment) return **`404`** for a deal a non-manager cannot see — a hidden deal looks the same as a missing one.
-- D1c.4 — Changing a deal's owner (`PATCH /deals/:id/assignment`) requires `canManageAssignment` (`403` otherwise); non-managers see the owner read-only. The Assign users drawer uses the same check (replacing `@Roles('superadmin','superuser')` on the tool endpoints).
-- D1c.5 — **Adding deals.** Managers: any rule. Non-managers: only when the pipeline's rule is `creator`, so the deal is assigned to them and stays on their board. Enforced on the server for **every** add path (Add deal on the board, bulk add, Clients → pipeline): otherwise `403` "Adding deals is off — this pipeline doesn't assign new deals to their creator." (the rule can change while the board is open). In the UI the **+ / Add deal** button is shown disabled with that text as a tooltip.
-- D1c.6 — A non-manager adding a client that already has a deal in the pipeline gets the duplicate error **without** the hidden deal being revealed or opened ("This client is already in this pipeline.").
-- D1c.7 — Managers who are admins/staff remain **eligible owners** (only super roles are excluded); seeing every deal does not change that.
-
-### Backend changes
-| File | Change |
-|---|---|
-| `src/crm/crm-access.ts` | `canManageAssignment(user)` (today `isSuperRole`); `dealVisibilityFilter(user)` → `undefined` for managers, `eq(crmDeals.assignedUserId, user.id)` otherwise |
-| `src/crm/crm-deals.service.ts` | `listDeals` applies the filter; shared `getVisibleDeal(dealId, user)` (pipeline visible **and** deal visible, else `404`) for move / assign / remove / details; `assignDeal` requires `canManageAssignment`; `createDealWithClient` / `addExistingClients` reject non-managers unless the locked pipeline's rule is `creator`; duplicate message per D1c.6 |
-| `src/crm/crm-assignment.controller.ts` | tool endpoints (`PATCH deal-assignment`, `distribute`, `unassign`) check `canManageAssignment` instead of `@Roles` |
-| `src/crm/crm.service.ts` | Access users preview/save keep their current super-role check until Settings → Permissions decides whether managers may edit access too |
-| any deal search / Clients → pipeline lookup | same filter, so nothing hidden surfaces |
-| pipeline list response | add `canManageAssignment` and `canAddDeals` (from the rule) per pipeline so the UI does not re-derive them |
-
-### Frontend
-- Board: no filtering logic — the API returns only visible deals; stage counts come from that list. Non-manager empty state: "No deals are assigned to you in this pipeline."
-- **+ / Add deal**: enabled when `canAddDeals`; otherwise disabled with the tooltip from D1c.5. Same for the Clients page "add to pipeline" action.
-- Assign users drawer entry point shown only when `canManageAssignment`.
-- Deal drawer: owner field read-only unless `canManageAssignment`.
+- D1c.1 — `canManagePipeline` (`crm-access.ts`) is the single check. There is no separate permission in Settings.
+- D1c.2 — Visibility is enforced server-side: `ownDealsOnly` is part of the `WHERE` of every deal query, including the locked re-checks inside transactions. Unassigned deals are hidden from staff.
+- D1c.3 — A deal someone cannot see returns `404` on every route, with the same message as a missing one; in a bulk delete it counts as missing.
+- D1c.4 — Changing an owner, the rule, the tools, stages, access and transfers return `403` for non-managers. A transfer needs both pipelines.
+- D1c.5 — Non-managers add only under Creator, on every add path (board, Clients → pipeline). Checked on the locked pipeline, because the rule can change while the form is open.
+- D1c.6 — Adding someone who is already in the pipeline says "This client is already in this pipeline." and reveals nothing about a hidden deal.
+- D1c.7 — Admins remain eligible owners (only super roles are excluded).
 
 ### Acceptance criteria
-- [ ] Superadmin sees every deal (incl. unassigned) and can add under any rule.
-- [ ] admin1 / staff1 (no drawer access) see only deals assigned to them; counts match; unassigned deals hidden.
-- [ ] Under Creator, admin1 / staff1 can add; the new deal is theirs and stays on their board. Under any other rule the Add button is disabled with the tooltip, and the API returns `403` for every add path.
-- [ ] Opening / moving / assigning / removing someone else's deal by id as a non-manager → `404`; changing an owner → `403`.
-- [ ] Adding an existing client as a non-manager → duplicate error without exposing the hidden deal.
-- [ ] Search and Clients → pipeline lookups show nothing a non-manager cannot see.
-- [ ] Switching `canManageAssignment` to the Settings grant later changes only the helper.
-
-### Definition of done
-
-Backend build passes · frontend build + lint pass · every acceptance item above verified manually with **three real accounts** (super role · admin with the grant · staff without it) · each hidden-deal path returns `404` and each owner change `403` when probed **directly against the API**, not only through the UI · `dealVisibilityFilter` is applied on every deal-reading endpoint (list, by id, search, Clients → pipeline lookup) · flipping the grant still touches only `canManageAssignment`.
+- [ ] Superadmin and a pipeline admin see every deal, including unassigned ones, and can add under any rule.
+- [ ] Staff see only their deals; counts and search match; without deals the board says so.
+- [ ] Under Creator, a staff member's new deal is theirs. Under another rule **+** is disabled with the reason, and the API returns `403`.
+- [ ] Someone else's deal by id → `404`; changing an owner as staff → `403`.
+- [ ] An admin who is not on a pipeline cannot open it (`404`).
 
 ---
 
@@ -426,7 +398,7 @@ Moved to **[`crm-deal-transfer.md`](crm-deal-transfer.md)** — names (Move / Ad
 - D4.6 — Client detail edits belong to the client only; they are not in a deal's History.
 - D4.7 — Remarks are permanent: no edit or delete. 1–2000 characters, newest on top. Added by whoever may see the deal's History (D4.9).
 - D4.8 — Moving to the same stage, or assigning the same owner, writes nothing.
-- D4.9 — **Who sees history (decided 2026-12-12).** Clients access → every client and their full History, even for pipelines the user cannot open. Pipeline access → the History (and remark box) of deals **assigned to them** only, else `403`; assignment managers (`canManageAssignment`, super roles today) see every deal's.
+- D4.9 — **Who sees history (decided 2026-12-12).** Clients access → every client and their full History, even for pipelines the user cannot open. Pipeline access → the History (and remark box) of every deal the user can see: managers all of them, everyone else the ones assigned to them (WI-1c). A hidden deal → `404`.
 - D4.10 — Existing deals start with one `added_to_pipeline` entry (linked or created by migration `0027`); earlier stage moves and owner changes were never recorded. (Q14)
 
 ### Entries
@@ -441,7 +413,7 @@ Moved to **[`crm-deal-transfer.md`](crm-deal-transfer.md)** — names (Move / Ad
 
 ### Code
 - Migration `0027_deal_history.sql`; `src/clients/client-activity.ts` (the only writer); `ClientsService.history` / `dealHistory`.
-- `GET /crm/deals/:dealId/history?page=` (20 per page, same shape as `GET /clients/:id/history`) and `POST /crm/deals/:dealId/remarks` `{ text }` → refreshed first page. Both `404` when the deal's pipeline is not visible, `403` when the deal is not the caller's (D4.9).
+- `GET /crm/deals/:dealId/history?page=` (20 per page, same shape as `GET /clients/:id/history`) and `POST /crm/deals/:dealId/remarks` `{ text }` → refreshed first page. Both `404` when the caller cannot see the deal (D4.9).
 - Frontend: `clients/components/activity-thread.jsx` (shared timeline), `crm/components/deal-history.jsx` (remark box + timeline), Details / History tabs in `deal-details-drawer.jsx`.
 
 ### Acceptance criteria
@@ -472,21 +444,21 @@ Reviewed the [Infynix CRM phase 1](../../../infynix-os/backend/docs/crm-phase1.m
 
 | Finding | Applicability here |
 |---|---|
-| Enforce deal visibility on the server across board totals/pages, search, details and mutations; return `404` for hidden deals. | **Matches WI-1c.** Keep it as a release gate; do not rely on hiding cards in the frontend. Cover every deal-reading and deal-mutating route, including transfer and delete. |
-| Owner sees all deals; other users see only deals they own, within pipelines they can access. | **Validate against our decided WI-1c policy.** Keep this project's assignment-drawer capability as the manager boundary; do not substitute Infynix's Owner/manager/staff role mapping or its `DealScope` verbatim. |
+| Enforce deal visibility on the server across board totals/pages, search, details and mutations; return `404` for hidden deals. | **Built (WI-1c).** |
+| Owner sees all deals; other users see only deals they own, within pipelines they can access. | **Built (WI-1c)**, with super roles and the pipeline's admins as managers. |
 | Eligible owners must be active, have CRM access and belong to the pipeline; the pipeline creator is included; super roles are not owners or access-list members. | **Consistent with D1.8** in [`crm-deal-assignments.md`](crm-deal-assignments.md). Retain the existing eligibility engine and creator-access behavior. |
-| Removing an access-list member who owns deals can offer **Unassign** or **Transfer to an eligible member who stays**; assignment source and pipeline rule are unchanged by a handover. | **Not currently in this project's Access users flow.** Record as Q19 before adding it; current behavior remains confirmed unassignment, not a new completed feature. |
+| Removing an access-list member who owns deals can offer **Unassign** or **Transfer to an eligible member who stays**; assignment source and pipeline rule are unchanged by a handover. | **Not built.** Removing someone warns and unassigns (Q19). |
 | Use set-based writes and bounded database round trips for board, assignment and bulk operations. | **Portable principle.** Preserve this project's one-engine/set-based approach and current 100-item API chunks. Infynix's 500-item chunk size is not a drop-in change; any limit increase needs request-size, query-count and performance validation here. |
-| Tenant-scoped client uniqueness by normalized email/phone, with Add deal reusing a matching client. | **Not portable without a product decision.** This project explicitly has no person-level client deduplication (see [`client-module.md`](client-module.md)); do not add uniqueness or silently merge/reuse clients as part of this CRM update. |
+| Tenant-scoped client uniqueness by normalized email/phone, with Add deal reusing a matching client. | **Built** (2026-12-12): see [`client-module.md`](client-module.md). |
 | `tenant_id` on CRM tables, RLS, `TenantDb.run()`, tenant-composite foreign keys and an implicit company Owner role. | **Tenant-specific; do not copy.** Keep this project's single-tenant schema, authorization model and existing pipeline/deal constraints. Continue checking visibility of both source and target pipelines. |
 | Fine-grained action grants, activity logs, payment actions and qualification actions appear in Infynix's phase-2 plan. | These are **planned there, not evidence of completed features**. They do not change this project's WI-1c/WI-4/WI-5 status or decisions; in particular, retain this plan's structured logs and manual payment-recording scope. |
 
 ### Outcome for this plan
 
 - No existing CRM work item is marked complete based on the other project's status.
-- WI-1c remains the server-side visibility and staff-release gate; WI-4 remains the structured activity-log plan.
-- Q19 tracks whether Access users should support transfer-on-removal as well as unassignment. Until that is decided and implemented, the current unassign flow remains authoritative.
-- Tenant isolation, tenant-specific client deduplication and Infynix's role names are excluded from this single-tenant plan.
+- WI-1c and client uniqueness were adopted on 2026-12-12; WI-4 remains the structured activity-log plan.
+- Q19: removing someone from a pipeline unassigns their deals; a handover is not planned for now.
+- Tenant isolation and Infynix's role names are excluded from this single-tenant plan.
 
 Reference: `https://github.com/rishebss/suite-backend` (Django/DRF) and `https://github.com/rishebss/suite-frontend` (React/Vite). Its CRM is the same product shape: `contacts.Contact` ≈ our `clients`, `crm.CRM` ≈ our `crm_deals`, `Pipeline.departments` ≈ our `crm_pipeline_users`.
 
@@ -511,10 +483,10 @@ Reference: `https://github.com/rishebss/suite-backend` (Django/DRF) and `https:/
 
 | # | Question | Current assumption |
 |---|---|---|
-| Q1 | Who may edit a pipeline's assignment rule and use the bulk tools? | ✅ **Decided:** super roles only for now; Settings → Permissions later. Super roles themselves never own deals (D1.8) |
+| Q1 | Who may edit a pipeline's assignment rule and use the bulk tools? | ✅ **Decided 2026-12-12:** super roles and the pipeline's admins. Super roles themselves never own deals (D1.8) |
 | Q2 | May a client have two deals in the same pipeline (needed to copy into a pipeline where it already is)? | ✅ **Decided:** no — checked by `client_id`; single transfer `409`, bulk skips and reports |
 | Q3 | May the assignment pool be a strict subset of pipeline users, or is "all members" enough? | ✅ **Decided:** no pool now — all eligible members. A future *"do not assign deals to admins"* filter is undecided (D1.12) |
-| Q4 | Which roles may create pipelines, manage stages, create deals and move deals? | deferred to Settings → Permissions; new actions super-roles only until then |
+| Q4 | Which roles may create pipelines, manage stages, create deals and move deals? | ✅ **Decided 2026-12-12:** admins and super roles create pipelines; managers do the rest; staff work on their own deals (§1.3) |
 | Q5 | Which deal-specific fields are required (value, priority, expected close date)? | none yet |
 | Q6 | What should CRM search match beyond name, email and phone? | server-side endpoint still to be built |
 | Q7 | Should `clients.status` be added now (payments) or later? | later, with WI-5 |
@@ -525,11 +497,11 @@ Reference: `https://github.com/rishebss/suite-backend` (Django/DRF) and `https:/
 | Q12 | When a deal is **moved**, does its deal log travel with it, or start fresh in the new pipeline? | **decided 2026-12-12:** it travels with the deal (D4.4) |
 | Q13 | Does a **single**-deal move also default to rebase, or keep the four owner options? | **Superseded 2026-12-06:** all single and bulk transfers follow the target rule; Creator / Manual leave deals unassigned, Round robin / Single user assign through the shared engine (D2.4–D2.6) |
 | Q14 | Should existing deals get a backfilled deal-log entry when WI-4 lands? | **decided 2026-12-12:** one `added_to_pipeline` entry each (D4.10) |
-| Q15 | Should staff see only the deals they own, or every deal in their pipelines? | **decided 2026-11-17:** super roles and assignment managers see every deal and can always add; other admins/staff see only their assigned deals and can add only under the Creator rule (WI-1c) |
-| Q16 | When a user is deactivated or loses CRM access, what happens to the deals they own? | today: kept; decide (cleanup view vs auto-unassign) |
+| Q15 | Should staff see only the deals they own, or every deal in their pipelines? | ✅ **Built 2026-12-12 (WI-1c):** super roles and the pipeline's admins see every deal; staff only their own |
+| Q16 | When a user is deactivated or loses CRM access, what happens to the deals they own? | **Deactivated — decided 2026-12-12:** warn with the count, then unassign in every pipeline. **Losing the CRM menu:** still open, deals are kept |
 | Q17 | Build the pipeline assignment history (WI-1b) before WI-2, or with WI-4? | **decided: before WI-2** — built 2026-11-16 |
 | Q18 | Add a one-step bulk **Reassign** tool (e.g. move all of A's round-robin deals to B, or re-share them) instead of Unassign + Share / Give? | not planned; today it is two actions (two history entries). If built, it logs one `deals_reassigned` entry |
-| Q19 | When removing an Access users member who owns deals, should the UI offer **Transfer to a remaining eligible user** as well as Unassign? | **Open.** Infynix's port supports both; this plan currently specifies unassignment. A transfer must preserve `assignment_source` and leave the pipeline rule unchanged. |
+| Q19 | When removing an Access users member who owns deals, should the UI offer **Transfer to a remaining eligible user** as well as Unassign? | **Decided 2026-12-12:** for now only unassign, with a warning |
 
 ---
 
@@ -539,17 +511,17 @@ Reference: `https://github.com/rishebss/suite-backend` (Django/DRF) and `https:/
 
 **Stages** ✅ — rename rejects blank, duplicate (any case) and foreign stages · reorder rejects duplicates and a stale list (`409`) · add appends last · delete rejects the last stage (`400`) and stages with deals (`409`) and renumbers the rest · unknown pipelines → `404`.
 
-**Deals** ✅ — Add deal creates client + deal atomically in the first stage · the client appears in Clients · any pipeline member can add deals **(current state only — WI-1c narrows this to assignment managers + the Creator rule)** · a deal cannot move to a foreign stage (`400`) · invisible pipelines → `404` · drag-and-drop by pointer and keyboard, rejected moves restore the stage and show an error · no saving indicator after a drop · arrows scroll by whole columns · one deal per client per pipeline, many pipelines per client · `created_by` shown as **Added by**; `added_to_pipeline` written to the client History thread · the drawer edits the client everywhere and deletes only this pipeline's deal · the create wizard lists only active users with CRM access · bulk add from Clients batches ≤ 100 and reports duplicates · the assignee list contains only active non-super users with CRM access and pipeline access · the DB rejects an owner who is not a pipeline member · rules behave as described in [`crm-deal-assignments.md`](crm-deal-assignments.md).
+**Deals** ✅ — Add deal creates client + deal atomically in the first stage · the client appears in Clients · who can add deals follows WI-1c · a deal cannot move to a foreign stage (`400`) · invisible pipelines → `404` · drag-and-drop by pointer and keyboard, rejected moves restore the stage and show an error · no saving indicator after a drop · arrows scroll by whole columns · one deal per client per pipeline, many pipelines per client · `created_by` shown as **Added by**; `added_to_pipeline` written to the client History thread · the drawer edits the client everywhere and deletes only this pipeline's deal · the create wizard lists only active users with CRM access · bulk add from Clients batches ≤ 100 and reports duplicates · the assignee list contains only active non-super users with CRM access and pipeline access · the DB rejects an owner who is not a pipeline member · rules behave as described in [`crm-deal-assignments.md`](crm-deal-assignments.md).
 
 **Deal card actions** ✅ — the settings button never starts a drag · outside pointer-down and Escape close the menu · Delete opens the shared `Alert` with client and pipeline names · confirming deletes the deal, the card disappears and an open drawer closes; a failure shows an error and keeps the card.
 
-**Access users** ✅ — only super roles see Edit · changes are staged until **Save** (Cancel discards) · the creator stays · super roles are never listed or addable (`400`) · removing users who own deals opens a popup with per-user counts; confirming unassigns them (`409` without confirmation) · removing the single-user target switches the rule to Manual · changes update the drawer and the selector without a reload · non-super roles get `403`.
+**Access users** ✅ — only managers open it · changes are staged until **Save** (Cancel discards) · the creator stays · super roles are never listed or addable (`400`) · removing users who own deals opens a popup with per-user counts; confirming unassigns them (`409` without confirmation) · removing the single-user target switches the rule to Manual · changes update the drawer and the selector without a reload · non-managers get `403`.
 
 **Persistence** ✅ — reload restores the last tab and pipeline per user · a saved pipeline that is no longer visible falls back to the first visible one · corrupt storage values are ignored.
 
 **WI-1 deal assignment** 🔶 built — see the acceptance criteria in [`crm-deal-assignments.md`](crm-deal-assignments.md) (manual check pending).
 **WI-1b pipeline history** 🔶 built — see the WI-1b acceptance criteria (manual check pending).
-**WI-1c deal visibility** ⬜ — see the WI-1c acceptance criteria + definition of done.
+**WI-1c own deals only** 🔶 — see the WI-1c acceptance criteria.
 **WI-2 move / WI-3 add** 🔶 implemented (single + bulk, Actions card, Select actions, card menu) — see [`crm-deal-transfer.md`](crm-deal-transfer.md); backend/frontend builds pass, manual UI acceptance pending. Both transfer modes follow the target assignment rule; bulk deletion from Select mode is also implemented and retains clients.
 **WI-4 deal history** 🔶 — see the WI-4 acceptance criteria.
 
@@ -789,13 +761,23 @@ Why the code looks the way it does, and what has already been tried. Read this b
 | Frontend | Bulk deletion chunks requests at 100 ids, confirms before deletion, reports progress, and preserves progress for retry after a failed chunk | stays within DTO limits and avoids a success-shaped partial failure |
 | Validation | Backend build and frontend build/lint pass; manual acceptance remains pending | deployment and database mutation were not performed |
 
+## 2026-12-12 — WI-1c, unique clients, deactivation
+
+| Area | Change | Why / note |
+|---|---|---|
+| Access | One manager rule (super roles + admins on the pipeline) replaces the super-role checks and closes the open stage, owner and delete gaps | staff could change stages and delete anyone's deals |
+| Deals | Non-managers work only with deals assigned to them, on every route | D1c.2–D1c.3 |
+| Clients | Unique by email / phone digits; migration `0028` | Add deal reuses, Add / Edit client refuses, imports skip |
+| Users | Deactivating unassigns their deals, like deleting (`release-user-deals.ts`) | deals no longer stay with someone who cannot sign in |
+| Fix | Renaming a user to a taken username or email returned `500` | Drizzle wraps the database error |
+
 ## 2026-12-12 — WI-4 built: deal history + remarks
 
 | Area | Change | Why / note |
 |---|---|---|
 | Log | One log (`client_activity_log` + `deal_id`, `actor_name`) instead of a second deal table; migration `0027` applied | the client's history is the source of truth and must outlive deleted deals |
 | Deal drawer | **Details / History** tabs; remark box on History | remarks and transactions read as one timeline |
-| Access | A deal's History and remarks: assignment managers, or the deal's owner; everyone else in the pipeline gets `403`. Clients access still shows every client's full History | D4.9 |
+| Access | A deal's History and remarks follow the deal: whoever can see it (since WI-1c, hidden deals return `404`). Clients access still shows every client's full History | D4.9 |
 | Tabs | `sliding-tabs.jsx` is now the only tab control (Clients page and client drawer too) and is smaller on phones | the drawers and the page had drifted to different sizes |
 | Docs | Moved from `explorewings/docs` to `erpnestbackend/docs` | the docs are versioned with the backend repo |
 | Fixes | Interrupted bulk Move resumes; board syncs after a partial failure; click-to-select cards; session and server-down screens | see `crm-deal-transfer.md` |

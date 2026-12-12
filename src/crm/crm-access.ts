@@ -7,15 +7,6 @@ export function isSuperRole(role: string): boolean {
 }
 
 /**
- * Assignment managers work with every deal of a pipeline; everyone else only
- * with the deals assigned to them. Super roles for now; Settings → Permissions
- * will extend this one check (WI-1c).
- */
-export function canManageAssignment(user: CrmUser): boolean {
-  return isSuperRole(user.role);
-}
-
-/**
  * Who may see (and work inside) a pipeline:
  * superadmin/superuser, the pipeline's creator, or a user granted access.
  */
@@ -28,23 +19,26 @@ export function canViewPipeline(
 }
 
 /**
- * Who may rename or delete a pipeline:
- * superadmin/superuser (any pipeline), the creator, or an admin with access.
- * Staff never can, even with access.
+ * Who manages a pipeline: superadmin/superuser (any pipeline) and admins on it.
+ * Managers see every deal and control the pipeline, its stages, its access
+ * list, the assignment rule and tools, deal owners and transfers. Everyone
+ * else (staff, even for a pipeline they created) works only with the deals
+ * assigned to them. This is the single check behind all of that.
  */
 export function canManagePipeline(
   user: CrmUser,
   pipeline: { createdBy: string | null },
   hasGrant: boolean,
 ): boolean {
-  if (isSuperRole(user.role) || pipeline.createdBy === user.id) return true;
-  return user.role === 'admin' && hasGrant;
+  return isSuperRole(user.role) || (user.role === 'admin' && canViewPipeline(user, pipeline, hasGrant));
 }
 
-/**
- * Who may add or remove users from a pipeline's access list.
- * Super roles for now; a dedicated permission item will govern this later.
- */
-export function canManagePipelineUsers(user: CrmUser): boolean {
-  return isSuperRole(user.role);
+/** Staff work in pipelines made for them; they cannot create one. */
+export function canCreatePipeline(user: CrmUser): boolean {
+  return isSuperRole(user.role) || user.role === 'admin';
+}
+
+/** Other people add deals only where the deal they add becomes theirs. */
+export function canAddDeals(canManage: boolean, pipeline: { dealAssignmentMethod: string }): boolean {
+  return canManage || pipeline.dealAssignmentMethod === 'creator';
 }

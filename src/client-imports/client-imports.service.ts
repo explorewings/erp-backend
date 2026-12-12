@@ -109,7 +109,8 @@ export class ClientImportsService {
         source: 'imported' as const,
         createdBy: userId,
       }));
-      const inserted = await tx.insert(clients).values(normalizedRows).returning({ id: clients.id });
+      // People who are already clients are skipped, not added twice.
+      const inserted = await this.clientsService.insertNew(tx, normalizedRows);
       // One statement for the whole batch (per-row inserts slowed imports down).
       await logClientActivities(
         tx,
@@ -121,6 +122,7 @@ export class ClientImportsService {
         })),
       );
 
+      // Rows handled so far, skipped ones included: the import is done when it reaches totalRows.
       const importedRows = clientImport.importedRows + normalizedRows.length;
       const [updated] = await tx
         .update(clientImports)
@@ -128,7 +130,11 @@ export class ClientImportsService {
         .where(eq(clientImports.id, id))
         .returning();
       if (!updated) throw new Error('Unable to update client import progress.');
-      return updated;
+      return {
+        ...updated,
+        createdCount: inserted.length,
+        duplicateCount: normalizedRows.length - inserted.length,
+      };
     });
   }
 

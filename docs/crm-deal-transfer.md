@@ -2,7 +2,7 @@
 
 _Split out of [`crm-plan.md`](crm-plan.md) on 2026-11-18. This file is the single source of truth for **moving deals and adding them to another pipeline**: decisions, backend and UI behavior, acceptance criteria and definition of done. Owners on arrival follow the target pipeline's rule, which is specified in [`crm-deal-assignments.md`](crm-deal-assignments.md) (references **D1.x**). The product contract (invariants, access rules) stays in `crm-plan.md`; the dated change history stays in its Part 7._
 
-**Where it lives in the app:** CRM → **Actions** → **Deal transfer** card for bulk operations, or a deal-card / board Select action for Move/Add; both open the right-side drawer (super roles only).
+**Where it lives in the app:** CRM → **Actions** → **Deal transfer** card for bulk operations, or a deal-card / board Select action for Move/Add; both open the right-side drawer (pipeline managers only).
 
 **Status:** 🔶 bulk and single-deal transfer, board **Select** actions, card-menu actions and bulk deletion are implemented. Frontend and backend builds pass; **manual acceptance is pending**.
 
@@ -40,7 +40,7 @@ Never write "copy" in user-facing strings, and never write "add leads" in code.
 - D2.5 — A `creator` or `manual` target always leaves transferred deals **unassigned**. The target's Creator rule is not applied to transfers, and there is no "keep current owner" override.
 - D2.6 — **Round robin / single user transfers.** Both single and bulk transfers assign through `chooseAssignees` when the target uses `round_robin` or `single_user`; if no eligible owner exists, the deal remains unassigned. `creator` and `manual` targets always leave transferred deals unassigned. `assignment_source` is the target's method when an owner is set, otherwise `NULL` (D1.6). _(Changed 2026-12-06; earlier single transfers allowed owner overrides.)_
 - D2.7 — **Duplicates** by `client_id` in the target (invariant I1 — one deal per client per pipeline). Bulk → **skip and report**, the rest of the chunk proceeds. Single → `409`.
-- D2.8 — Super roles only for now (`403` otherwise). Source and target must be visible (`404`). Mixed source pipelines in one call → `400`. Same pipeline as target → `400` for both modes (Move: "already in"; Add: "already in this pipeline").
+- D2.8 — Managers of **both** pipelines only (`403` otherwise); the drawer lists only targets the user manages. Source and target must be visible (`404`). Mixed source pipelines in one call → `400`. Same pipeline as target → `400` for both modes (Move: "already in"; Add: "already in this pipeline").
 - D2.9 — The UI is a **3-step right-side drawer**: (1) selection method — *by stage* (enabled) / *by fields* (disabled, "Coming soon"), (2) stages with their deal counts (multi-select), (3) **Add** / **Move** tabs + target pipeline, which expands to list its stages for the landing stage. Every step gates **Next** and guides the user; do not merge or remove steps.
 - D2.10 — `created_by` (provenance, I8) is unchanged on a Move; Add to another pipeline sets `created_by` = actor.
 - D2.11 — **Selection covers every deal in the chosen stages**, not only the cards loaded on the board. The board is paged (100 per stage), so the drawer takes per-stage **counts** from `GET /crm/pipelines/:id/board` and the **deal ids** from `GET /crm/pipelines/:id/deal-ids?stageIds=` at submit time. _(2026-11-18.)_
@@ -115,7 +115,7 @@ Same service and assignment behavior as bulk with a one-item list, except: deal 
 In Select mode, clicking a card toggles it: a selected card gets an orange outline and tint, with no checkbox, and **View** still opens the details (cards don't drag while selecting), **Select all** per stage (all deals in the stage, via `deal-ids`, not only loaded cards), and a dropdown trigger labelled **(N) Select** with **Move to pipeline**, **Add to another pipeline**, **Delete**, and **Cancel selection** in its footer. Pipeline switches and leaving Select mode clear the selection. In-flight stage selections are ignored if the pipeline or selection mode changes, and bulk actions wait until pending stage selections finish. Transfers reuse the bulk endpoint (chunks of 100); deletion uses `POST /crm/deals/delete` in chunks of 100 with confirmation, progress, and retry from the failed chunk.
 
 ### Card menu
-`crm-card.jsx` **Move to pipeline** / **Add to another pipeline** call `onRequestTransferDeal(deal, 'move' | 'copy')`, threaded through `kanban-board.jsx` to `crm.jsx`. Actions are shown to super roles. Single and bulk flows use the target's rule; the final Destination step displays an alert explaining whether deals will be unassigned (Creator / Manual) or reassigned by Round robin / Single user.
+`crm-card.jsx` **Move to pipeline** / **Add to another pipeline** call `onRequestTransferDeal(deal, 'move' | 'copy')`, threaded through `kanban-board.jsx` to `crm.jsx`. Actions are shown to the pipeline's managers. Single and bulk flows use the target's rule; the final Destination step displays an alert explaining whether deals will be unassigned (Creator / Manual) or reassigned by Round robin / Single user.
 
 ---
 
@@ -125,7 +125,7 @@ In Select mode, clicking a card toggles it: a selected card gets an orange outli
 - [ ] (both) Selecting a stage transfers **every** deal in it, including deals beyond the first 100 loaded on the board (D2.11).
 - [ ] (both) A client already in the target is skipped and named in the result; the rest of the chunk proceeds.
 - [ ] (both) Owners: a `round_robin` / `single_user` target assigns them and sets `assignment_source`; `creator` / `manual` targets leave them unassigned, and the result says how many.
-- [ ] (both) A stage from another pipeline → `400`; Move into the same pipeline → `400`; mixed source pipelines → `400`; non-super roles → `403`; invisible pipelines → `404`.
+- [ ] (both) A stage from another pipeline → `400`; Move into the same pipeline → `400`; mixed source pipelines → `400`; non-managers → `403`; invisible pipelines → `404`.
 - [ ] (both) A 100-deal Move takes a bounded number of statements (one per owner), not one per deal (D2.12).
 - [ ] (both) While running, the drawer cannot be closed; the progress bar is in view; a failure shows how many were transferred before it stopped.
 - [ ] (single + bulk) Target Creator / Manual always leaves deals unassigned regardless of source owner or access; Round robin / Single user assigns using the target rule.

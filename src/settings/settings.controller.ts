@@ -8,6 +8,7 @@ import {
   HttpCode,
   Inject,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -16,29 +17,18 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as bcrypt from 'bcryptjs';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { JwtGuard } from '../auth/guards/jwt.guard';
 import { Roles, RolesGuard } from '../auth/guards/roles.guard';
 import { DRIZZLE, DrizzleDb } from '../database.module';
-import { access, accessItems, crmDeals, crmPipelines, NewUserRow, UserRow, users } from '../schema';
+import { access, accessItems, NewUserRow, UserRow, users } from '../schema';
 import { UsersService } from '../users/users.service';
 import type { AuthUser } from '../auth/auth.service';
-import { logClientActivities } from '../clients/client-activity';
-import { logPipelineActivities, PipelineActivityEntry } from '../crm/pipeline-activity';
+import { isUniqueViolation } from '../crm/db-errors';
+import { countUserDeals, releaseUserDeals } from '../crm/release-user-deals';
 import { CheckUserAvailabilityDto } from './dto/check-user-availability.dto';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
-
-function isUniqueViolation(
-  error: unknown,
-): error is { code: '23505'; constraint?: string } {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === '23505'
-  )
-}
 
 @Controller('settings')
 @UseGuards(JwtGuard, RolesGuard)
@@ -125,14 +115,15 @@ export class SettingsController {
       return rest;
     } catch (error: unknown) {
       if (isUniqueViolation(error)) {
-        if (error.constraint === 'users_username_unique_idx') {
+        const { constraint } = ((error as { cause?: unknown }).cause ?? error) as { constraint?: string };
+        if (constraint === 'users_username_unique_idx') {
           throw new ConflictException({
             code: 'USERNAME_EXISTS',
             field: 'username',
             message: 'Username already exists.',
           });
         }
-        if (error.constraint === 'users_email_unique_idx') {
+        if (constraint === 'users_email_unique_idx') {
           throw new ConflictException({
             code: 'EMAIL_EXISTS',
             field: 'email',
@@ -144,9 +135,18 @@ export class SettingsController {
     }
   }
 
+  /** What deactivating or deleting this user would unassign. */
+  @Get('users/:id/deal-count')
+  @Roles('superadmin', 'superuser')
+  userDealCount(@Param('id', ParseUUIDPipe) id: string) {
+    return countUserDeals(this.db, id);
+  }
+
+  /** Deactivating a user also unassigns every deal they own. */
   @Patch('users/:id')
   @Roles('superadmin', 'superuser')
   async updateUser(
+    @Req() req: { user: AuthUser },
     @Param('id') id: string,
     @Body() dto: UpdateUserDto,
   ): Promise<Omit<UserRow, 'passwordHash'>> {
@@ -177,12 +177,13 @@ export class SettingsController {
     }
 
     try {
-      const updated = await this.db
-        .update(users)
-        .set(updates)
-        .where(eq(users.id, id))
-        .returning()
-        .then((rows) => rows[0]);
+      const updated = await this.db.transaction(async (tx) => {
+        if (updates.status === 'inactive' && existing.status !== 'inactive') {
+          await releaseUserDeals(tx, existing, req.user, 'user_deactivated');
+        }
+        const [row] = await tx.update(users).set(updates).where(eq(users.id, id)).returning();
+        return row;
+      });
       // Fallback if the where syntax above is unsupported by this drizzle version.
       if (!updated) {
         throw new BadRequestException('User not found or update failed.');
@@ -190,7 +191,7 @@ export class SettingsController {
       const { passwordHash: _passwordHash, ...rest } = updated;
       return rest;
     } catch (error: any) {
-      if (error?.code === '23505') {
+      if (isUniqueViolation(error)) {
         throw new BadRequestException('Username or email already exists.');
       }
       throw error;
@@ -211,87 +212,7 @@ export class SettingsController {
     }
     try {
       await this.db.transaction(async (tx) => {
-        // Per-pipeline counts first, for the pipeline history (WI-1b).
-        const owned = await tx
-          .select({ pipelineId: crmDeals.pipelineId, count: sql<number>`count(*)::int` })
-          .from(crmDeals)
-          .where(eq(crmDeals.assignedUserId, id))
-          .groupBy(crmDeals.pipelineId);
-        const ownedDeals = await tx
-          .select({
-            id: crmDeals.id,
-            clientId: crmDeals.clientId,
-            pipelineId: crmDeals.pipelineId,
-            pipelineName: crmPipelines.name,
-          })
-          .from(crmDeals)
-          .innerJoin(crmPipelines, eq(crmPipelines.id, crmDeals.pipelineId))
-          .where(eq(crmDeals.assignedUserId, id));
-        await logClientActivities(
-          tx,
-          ownedDeals.map((deal) => ({
-            clientId: deal.clientId,
-            dealId: deal.id,
-            actorId: req.user.id,
-            action: 'assignment_changed' as const,
-            meta: {
-              pipelineId: deal.pipelineId,
-              pipelineName: deal.pipelineName,
-              fromUserId: id,
-              fromUsername: existing.username,
-              toUserId: null,
-              reason: 'user_deleted' as const,
-            },
-          })),
-        );
-        // Their deals become unassigned, so nothing records how they were assigned any more.
-        await tx
-          .update(crmDeals)
-          .set({ assignedUserId: null, assignmentSource: null, updatedAt: new Date() })
-          .where(eq(crmDeals.assignedUserId, id));
-        // A pipeline that sent every new deal to this user falls back to manual,
-        // same as removing the single-user target from the pipeline's access list.
-        const reset = await tx
-          .update(crmPipelines)
-          .set({ dealAssignmentMethod: 'manual', dealAssignmentUserId: null, updatedAt: new Date() })
-          .where(eq(crmPipelines.dealAssignmentUserId, id))
-          .returning({ id: crmPipelines.id });
-
-        // One history row per pipeline where the delete unassigned deals or reset the rule.
-        const countByPipeline = new Map(owned.map((row) => [row.pipelineId, row.count]));
-        const resetIds = new Set(reset.map((row) => row.id));
-        const actor = { id: req.user.id, username: req.user.username };
-        const entries: PipelineActivityEntry[] = [
-          ...[...resetIds].map((pipelineId) => ({
-            pipelineId,
-            action: 'rule_auto_changed' as const,
-            actor,
-            meta: {
-              fromMethod: 'single_user',
-              toMethod: 'manual',
-              userId: id,
-              username: existing.username,
-              reason: 'user_deleted',
-              dealsUnassigned: countByPipeline.get(pipelineId) ?? 0,
-            },
-          })),
-          ...owned
-            .filter((row) => !resetIds.has(row.pipelineId))
-            .map((row) => ({
-              pipelineId: row.pipelineId,
-              action: 'deals_unassigned' as const,
-              actor,
-              meta: {
-                source: null,
-                userId: id,
-                username: existing.username,
-                count: row.count,
-                reason: 'user_deleted',
-              },
-            })),
-        ];
-        await logPipelineActivities(tx, entries);
-
+        await releaseUserDeals(tx, existing, req.user, 'user_deleted');
         await tx.delete(users).where(eq(users.id, id));
       });
     } catch (error) {

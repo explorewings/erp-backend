@@ -32,7 +32,7 @@ export type ClientActivityMeta = {
   toUserId?: string | null;
   toUsername?: string | null;
   method?: string | null;
-  reason?: 'deal_deleted' | 'pipeline_deleted' | 'access_removed' | 'user_deleted';
+  reason?: 'deal_deleted' | 'pipeline_deleted' | 'access_removed' | 'user_deleted' | 'user_deactivated';
   // remark
   text?: string;
 };

@@ -10,6 +10,7 @@ import {
 import { and, asc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDb } from '../database.module';
 import {
+  access,
   CrmPipelineRow,
   CrmPipelineStageRow,
   crmDeals,
@@ -20,8 +21,9 @@ import {
 } from '../schema';
 import { logClientActivities } from '../clients/client-activity';
 import {
+  canAddDeals,
+  canCreatePipeline,
   canManagePipeline,
-  canManagePipelineUsers,
   canViewPipeline,
   CrmUser,
   isSuperRole,
@@ -55,6 +57,7 @@ function toPipelineResponse(
     position: pipeline.position,
     dealAssignmentMethod: pipeline.dealAssignmentMethod,
     dealCount,
+    canAddDeals: canAddDeals(canManage, pipeline),
     createdAt: pipeline.createdAt,
     updatedAt: pipeline.updatedAt,
     createdBy: pipeline.createdBy,
@@ -127,8 +130,8 @@ export class CrmService {
     return { pipeline, canManage: canManagePipeline(user, pipeline, hasGrant) };
   }
 
-  /** Like getVisiblePipeline, but also requires rename/delete permission. */
-  private async getManageablePipeline(pipelineId: number, user: CrmUser) {
+  /** Like getVisiblePipeline, but only for the pipeline's managers (403 otherwise). */
+  async getManageablePipeline(pipelineId: number, user: CrmUser) {
     const { pipeline, canManage } = await this.getVisiblePipeline(pipelineId, user);
     if (!canManage) {
       throw new ForbiddenException('You do not have permission to change this pipeline.');
@@ -164,6 +167,7 @@ export class CrmService {
         .select({
           pipelineId: crmDeals.pipelineId,
           count: sql<number>`count(*)::int`,
+          ownCount: sql<number>`count(*) FILTER (WHERE ${crmDeals.assignedUserId} = ${user.id})::int`,
         })
         .from(crmDeals)
         .where(inArray(crmDeals.pipelineId, visibleIds))
@@ -173,21 +177,27 @@ export class CrmService {
     const stagesByPipeline = groupBy(stageRows, (stage) => stage.pipelineId);
     const accessByPipeline = groupBy(accessRows, (access) => access.pipelineId);
     const dealCountsByPipeline = new Map(
-      dealCountRows.map(({ pipelineId, count }) => [pipelineId, count]),
+      dealCountRows.map((row) => [row.pipelineId, row]),
     );
 
-    return visible.map((pipeline) =>
-      toPipelineResponse(
+    return visible.map((pipeline) => {
+      const canManage = canManagePipeline(user, pipeline, grantedIds.has(pipeline.id));
+      const counts = dealCountsByPipeline.get(pipeline.id);
+      return toPipelineResponse(
         pipeline,
         stagesByPipeline.get(pipeline.id) ?? [],
-        (accessByPipeline.get(pipeline.id) ?? []).map((access) => access.userId),
-        canManagePipeline(user, pipeline, grantedIds.has(pipeline.id)),
-        dealCountsByPipeline.get(pipeline.id) ?? 0,
-      ),
-    );
+        // The access list is the managers' business, and so are other people's deals.
+        canManage ? (accessByPipeline.get(pipeline.id) ?? []).map((row) => row.userId) : [],
+        canManage,
+        (canManage ? counts?.count : counts?.ownCount) ?? 0,
+      );
+    });
   }
 
   async createPipeline(dto: CreateCrmPipelineDto, user: CrmUser) {
+    if (!canCreatePipeline(user)) {
+      throw new ForbiddenException('Only admins can create pipelines.');
+    }
     const name = dto.name.trim();
     const stages = dto.stages.map((stage) => stage.trim()).filter(Boolean);
     if (!name) throw new BadRequestException('Pipeline name is required.');
@@ -217,6 +227,7 @@ export class CrmService {
     if (candidates.some(({ role }) => isSuperRole(role))) {
       throw new BadRequestException('Superadmins already have full access and cannot be added to a pipeline.');
     }
+    await this.assertCrmAccess(this.db, requestedIds);
     const allowedUserIds = [...(isSuperRole(user.role) ? [] : [user.id]), ...requestedIds];
 
     try {
@@ -286,9 +297,22 @@ export class CrmService {
 
   // --------------------------------------------------------- pipeline users
 
+  /** Someone without the CRM menu could not open the pipeline or own its deals. */
+  private async assertCrmAccess(db: DrizzleDb | CrmTx, userIds: string[]) {
+    if (userIds.length === 0) return;
+    const rows = await db
+      .select({ userId: access.userId })
+      .from(access)
+      .where(and(inArray(access.userId, userIds), eq(access.code, 'menu:crm'), eq(access.allowed, true)));
+    const granted = new Set(rows.map((row) => row.userId));
+    if (userIds.some((id) => !granted.has(id))) {
+      throw new BadRequestException('Only users with CRM access can be added to a pipeline.');
+    }
+  }
+
   /** The pipeline's access rows joined with user identity, for the Assign users drawer. */
   async listPipelineUsers(pipelineId: number, user: CrmUser) {
-    const { pipeline } = await this.getVisiblePipeline(pipelineId, user);
+    const pipeline = await this.getManageablePipeline(pipelineId, user);
     return this.db
       .select({
         id: users.id,
@@ -311,6 +335,7 @@ export class CrmService {
     tx: CrmTx,
     pipeline: { id: number; createdBy: string | null },
     rawUserIds: string[],
+    user: CrmUser,
   ) {
     const desired = new Set(rawUserIds);
     if (pipeline.createdBy) desired.add(pipeline.createdBy);
@@ -333,6 +358,9 @@ export class CrmService {
 
     const addedIds = [...desired].filter((id) => !current.has(id));
     const removedIds = [...current].filter((id) => !desired.has(id));
+    if (removedIds.includes(user.id)) {
+      throw new BadRequestException('You cannot remove yourself from a pipeline. Ask another admin to do it.');
+    }
 
     const added = addedIds.length
       ? await tx
@@ -346,6 +374,7 @@ export class CrmService {
     if (inactiveOrMissing.length > 0) {
       throw new BadRequestException('One or more users do not exist or are inactive.');
     }
+    await this.assertCrmAccess(tx, addedIds);
 
     let removed: { userId: string; username: string | null; dealCount: number }[] = [];
     if (removedIds.length > 0) {
@@ -370,16 +399,13 @@ export class CrmService {
 
   /** What saving this member list would do — shown in the confirmation before saving. */
   async previewPipelineUsers(pipelineId: number, userIds: string[], user: CrmUser) {
-    if (!canManagePipelineUsers(user)) {
-      throw new ForbiddenException('Only a superadmin can change pipeline access.');
-    }
-    const { pipeline } = await this.getVisiblePipeline(pipelineId, user);
+    const pipeline = await this.getManageablePipeline(pipelineId, user);
     const [rule] = await this.db
       .select({ method: crmPipelines.dealAssignmentMethod, singleUserId: crmPipelines.dealAssignmentUserId })
       .from(crmPipelines)
       .where(eq(crmPipelines.id, pipeline.id));
 
-    const plan = await this.db.transaction((tx) => this.planMembership(tx, pipeline, userIds));
+    const plan = await this.db.transaction((tx) => this.planMembership(tx, pipeline, userIds, user));
     const singleUserRemoved =
       rule?.method === 'single_user' && rule.singleUserId
         ? (plan.removed.find((row) => row.userId === rule.singleUserId) ?? null)
@@ -405,10 +431,7 @@ export class CrmService {
     confirmUnassign: boolean,
     user: CrmUser,
   ) {
-    if (!canManagePipelineUsers(user)) {
-      throw new ForbiddenException('Only a superadmin can change pipeline access.');
-    }
-    const { pipeline } = await this.getVisiblePipeline(pipelineId, user);
+    const pipeline = await this.getManageablePipeline(pipelineId, user);
 
     const result = await this.db.transaction(async (tx) => {
       // Same lock as deal assignment, so no deal can be given to a user
@@ -423,7 +446,7 @@ export class CrmService {
         .for('update');
       if (!locked) throw new NotFoundException('Pipeline not found.');
 
-      const plan = await this.planMembership(tx, pipeline, userIds);
+      const plan = await this.planMembership(tx, pipeline, userIds, user);
       const dealsToUnassign = plan.removed.reduce((sum, row) => sum + row.dealCount, 0);
       if (dealsToUnassign > 0 && !confirmUnassign) {
         throw new ConflictException(
@@ -584,7 +607,7 @@ export class CrmService {
     const name = rawName.trim();
     if (!name) throw new BadRequestException('Stage name is required.');
 
-    await this.getVisiblePipeline(pipelineId, user);
+    await this.getManageablePipeline(pipelineId, user);
     const duplicateMessage = `A stage named "${name}" already exists in this pipeline.`;
 
     try {
@@ -617,7 +640,7 @@ export class CrmService {
   }
 
   async deleteStage(pipelineId: number, stageId: number, user: CrmUser) {
-    await this.getVisiblePipeline(pipelineId, user);
+    await this.getManageablePipeline(pipelineId, user);
 
     return this.db.transaction(async (tx) => {
       const stages = await tx
@@ -661,7 +684,7 @@ export class CrmService {
     const name = rawName.trim();
     if (!name) throw new BadRequestException('Stage name is required.');
 
-    await this.getVisiblePipeline(pipelineId, user);
+    await this.getManageablePipeline(pipelineId, user);
     const duplicateMessage = `A stage named "${name}" already exists in this pipeline.`;
 
     try {
@@ -699,7 +722,7 @@ export class CrmService {
       throw new BadRequestException('stageIds must not contain duplicates.');
     }
 
-    await this.getVisiblePipeline(pipelineId, user);
+    await this.getManageablePipeline(pipelineId, user);
 
     return this.db.transaction(async (tx) => {
       const stages = await tx

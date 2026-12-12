@@ -28,14 +28,18 @@ import { TransferCrmDealsDto } from './dto/transfer-deals.dto';
 
 type AuthedRequest = { user: CrmUser };
 
-/** Deal endpoints. All require access to the deal's pipeline. */
+/**
+ * Deal endpoints. All require access to the deal's pipeline; there, managers
+ * reach every deal and everyone else only the deals assigned to them.
+ */
 @Controller('crm')
 @UseGuards(JwtGuard, MenuAccessGuard, RolesGuard)
 @MenuAccess('menu:crm')
 export class CrmDealsController {
   constructor(private readonly deals: CrmDealsService) {}
 
-  /** Active users who have CRM menu access. */
+  /** Active users who have CRM menu access, to pick a pipeline's people from. */
+  @Roles('superadmin', 'superuser', 'admin')
   @Get('users/eligible')
   listCrmEligibleUsers() {
     return this.deals.listCrmEligibleUsers();
@@ -107,15 +111,13 @@ export class CrmDealsController {
     return this.deals.addExistingClients(pipelineId, dto.clientIds, req.user);
   }
 
-  /** Bulk move (same deals) or copy (new deals) into another pipeline. Super roles only for now. */
-  @Roles('superadmin', 'superuser')
+  /** Bulk move (same deals) or copy (new deals) into another pipeline. Managers of both pipelines. */
   @Post('deals/transfer')
   transfer(@Req() req: AuthedRequest, @Body() dto: TransferCrmDealsDto) {
     return this.deals.transferDeals(dto, req.user);
   }
 
-  /** Move or add one deal to another pipeline, with an explicit owner policy. */
-  @Roles('superadmin', 'superuser')
+  /** Move or add one deal to another pipeline. Managers of both pipelines. */
   @Post('deals/:dealId/transfer')
   transferOne(
     @Req() req: AuthedRequest,
@@ -167,7 +169,7 @@ export class CrmDealsController {
     return this.deals.removeDeal(dealId, req.user);
   }
 
-  /** Assign or clear the owner of a deal. Owners must have access to its pipeline. */
+  /** Assign or clear the owner of a deal (managers). Owners must have access to its pipeline. */
   @Patch('deals/:dealId/assignment')
   assign(
     @Req() req: AuthedRequest,
