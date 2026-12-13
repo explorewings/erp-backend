@@ -35,6 +35,10 @@ export type ClientActivityMeta = {
   reason?: 'deal_deleted' | 'pipeline_deleted' | 'access_removed' | 'user_deleted' | 'user_deactivated';
   // remark
   text?: string;
+  // booking created from the deal
+  bookingId?: number;
+  bookingNumber?: string;
+  tripTitle?: string;
 };
 
 export type ClientActivityEntry = {

@@ -149,6 +149,8 @@ export class CalendarService {
   // --------------------------------------------------------------- create
 
   async create(viewer: Viewer, dto: CreateCalendarEventDto) {
+    // Booking events are created only by the bookings module (docs/booking-plan.md B9).
+    if (dto.type === 'booking') bad('Bookings can be created under the bookings page for now.', 'BOOKING_NOT_ALLOWED');
     if (dto.type === 'followup' && process.env.CALENDAR_FOLLOWUP_ENABLED !== 'true') {
       bad('Follow-ups are not available yet.', 'FOLLOWUP_DISABLED');
     }
@@ -610,6 +612,7 @@ export class CalendarService {
         completionRemarks: row.completionRemarks,
         extensionUntil: row.extensionUntil,
         extensionReason: row.extensionReason,
+        bookingId: row.bookingId ?? null,
         version: row.version,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,

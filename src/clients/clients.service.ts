@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { and, desc, eq, ilike, inArray, ne, or, sql, SQL } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDb } from '../database.module';
-import { clientActivityLog, clientImports, clients, users } from '../schema';
+import { bookings, clientActivityLog, clientImports, clients, users } from '../schema';
 import { isUniqueViolation } from '../crm/db-errors';
 import { logClientActivity } from './client-activity';
 import { CreateClientDto } from './dto/create-client.dto';
@@ -257,11 +257,46 @@ export class ClientsService {
   }
 
   async remove(id: number) {
+    await this.assertNoBookings(this.db, [id]);
     const [deleted] = await this.db
       .delete(clients)
       .where(eq(clients.id, id))
-      .returning({ id: clients.id });
+      .returning({ id: clients.id })
+      .catch((error) => this.rethrowBookingReference(error));
     return deleted ?? null;
+  }
+
+  /**
+   * bookings.client_id is ON DELETE RESTRICT (docs/booking-plan.md §6.1): a
+   * client with bookings is never deleted, and a batch deletes nothing if any
+   * of its clients has one.
+   */
+  private async assertNoBookings(db: DbOrTx, ids: number[]) {
+    if (!ids.length) return;
+    const rows = await db
+      .select({ name: clients.name, count: sql<number>`count(${bookings.id})::int` })
+      .from(bookings)
+      .innerJoin(clients, eq(clients.id, bookings.clientId))
+      .where(inArray(bookings.clientId, ids))
+      .groupBy(clients.id, clients.name)
+      .orderBy(clients.name);
+    if (!rows.length) return;
+    if (ids.length === 1) {
+      const count = rows[0].count;
+      throw new ConflictException(`This client has ${count} booking${count === 1 ? '' : 's'} and can't be deleted.`);
+    }
+    const names = rows.slice(0, 5).map((row) => row.name).join(', ');
+    const more = rows.length > 5 ? ` and ${rows.length - 5} more` : '';
+    throw new ConflictException(
+      `${rows.length} of these clients have bookings and can't be deleted: ${names}${more}. Nothing was deleted.`,
+    );
+  }
+
+  /** Race fallback: a booking was added between the check and the delete. */
+  private rethrowBookingReference(error: unknown): never {
+    const code = (error as { code?: string })?.code ?? (error as { cause?: { code?: string } })?.cause?.code;
+    if (code === '23503') throw new ConflictException('This client has bookings and can\'t be deleted.');
+    throw error;
   }
 
   async removeMany(ids: number[]) {
@@ -270,10 +305,12 @@ export class ClientsService {
     }
 
     const uniqueIds = [...new Set(ids)];
+    await this.assertNoBookings(this.db, uniqueIds);
     const deleted = await this.db
       .delete(clients)
       .where(inArray(clients.id, uniqueIds))
-      .returning({ id: clients.id });
+      .returning({ id: clients.id })
+      .catch((error) => this.rethrowBookingReference(error));
     return { deletedCount: deleted.length };
   }
 
@@ -287,6 +324,18 @@ export class ClientsService {
       if (!clientImport) throw new NotFoundException('Client import not found.');
       if (clientImport.status === 'processing') {
         throw new BadRequestException('Wait for the client import to finish before deleting it.');
+      }
+
+      // Abort instead of skipping: the frontend repeats this call until remainingCount is 0.
+      const [booked] = await tx
+        .select({ count: sql<number>`count(DISTINCT ${bookings.clientId})::int` })
+        .from(bookings)
+        .innerJoin(clients, eq(clients.id, bookings.clientId))
+        .where(eq(clients.importId, importId));
+      if (booked && booked.count > 0) {
+        throw new ConflictException(
+          `${booked.count} client${booked.count === 1 ? '' : 's'} from this import ${booked.count === 1 ? 'has' : 'have'} bookings, so the import can't be deleted.`,
+        );
       }
 
       const batch = await tx

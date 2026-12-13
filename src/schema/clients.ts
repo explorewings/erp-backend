@@ -48,6 +48,7 @@ export const CLIENT_ACTIVITY_ACTIONS = [
   'pipeline_changed',
   'removed_from_pipeline',
   'remark_added',
+  'booking_created',
 ] as const;
 export type ClientActivityAction = (typeof CLIENT_ACTIVITY_ACTIONS)[number];
 

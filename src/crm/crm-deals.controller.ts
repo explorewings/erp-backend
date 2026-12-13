@@ -133,6 +133,12 @@ export class CrmDealsController {
     return this.deals.removeDeals(dto, req.user);
   }
 
+  /** One deal you may work with, in the card shape. */
+  @Get('deals/:dealId')
+  getOne(@Req() req: AuthedRequest, @Param('dealId', ParseIntPipe) dealId: number) {
+    return this.deals.getDeal(dealId, req.user);
+  }
+
   /** The deal's history, latest first, 20 per page. */
   @Get('deals/:dealId/history')
   history(

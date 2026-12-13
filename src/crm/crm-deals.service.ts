@@ -823,6 +823,14 @@ export class CrmDealsService {
     );
   }
 
+  /** One deal in the card shape (opened from a booking's "From CRM deal" link). */
+  async getDeal(dealId: number, user: CrmUser) {
+    await this.getVisibleDeal(dealId, user);
+    const [row] = await this.boardSelect().where(eq(crmDeals.id, dealId)).limit(1);
+    if (!row) throw new NotFoundException('Deal not found.');
+    return toDealResponse(row.deal, row.client, row.createdByUsername, row.assignedUserUsername);
+  }
+
   /** The deal's own history, latest first, 20 per page. */
   async dealHistory(dealId: number, page: number, user: CrmUser) {
     await this.getVisibleDeal(dealId, user);

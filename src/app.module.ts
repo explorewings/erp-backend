@@ -14,6 +14,7 @@ import { CrmModule } from './crm/crm.module';
 import { CalendarModule } from './calendar/calendar.module';
 import { NotificationsModule } from './notifications/notifications.module';
 import { ReportsModule } from './reports/reports.module';
+import { BookingsModule } from './bookings/bookings.module';
 
 @Module({
   imports: [
@@ -31,6 +32,7 @@ import { ReportsModule } from './reports/reports.module';
     CalendarModule,
     NotificationsModule,
     ReportsModule,
+    BookingsModule,
   ],
   controllers: [AppController],
 })

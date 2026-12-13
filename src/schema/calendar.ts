@@ -1,9 +1,10 @@
 import { integer, jsonb, pgTable, serial, text, timestamp, unique, uuid } from 'drizzle-orm/pg-core';
+import { bookings } from './bookings';
 import { users } from './users';
 
-/* Calendar v2 — mirrors migrations 0011_calendar_v2.sql and 0012_calendar_extension_requests.sql (constraints live there). */
+/* Calendar v2 — mirrors migrations 0011_calendar_v2.sql, 0012_calendar_extension_requests.sql and 0030_calendar_booking_events.sql (constraints live there). */
 
-export const calendarEventTypes = ['task', 'announcement', 'meeting', 'followup'] as const;
+export const calendarEventTypes = ['task', 'announcement', 'meeting', 'followup', 'booking'] as const;
 export type CalendarEventType = (typeof calendarEventTypes)[number];
 
 export const calendarEvents = pgTable('calendar_events', {
@@ -27,6 +28,8 @@ export const calendarEvents = pgTable('calendar_events', {
   completionRemarks: text('completion_remarks'),
   extensionUntil: timestamp('extension_until', { withTimezone: true }),
   extensionReason: text('extension_reason'),
+  /** Only on type 'booking'; written by the bookings module, never by the calendar API. */
+  bookingId: integer('booking_id').references(() => bookings.id, { onDelete: 'cascade' }),
   version: integer('version').notNull().default(1),
   createdBy: uuid('created_by')
     .notNull()

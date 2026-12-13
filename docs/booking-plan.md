@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Draft for owner sign-off. No code written.** |
+| Status | **Implemented (backend + frontend), pending review and migration on Neon.** |
 | Date | 2026-12-13 |
 | Replaces | `booking-management-final-plan.md` (external 1,241-line plan) for v1 scope. That plan's ledger, refunds, cancellation settlement, items-per-booking and 8 reports are **out of scope**; this document is the v1 contract. |
 | Backend | `erpnestbackend` — NestJS 10, Drizzle ORM 0.45, Postgres (Neon) |
@@ -16,7 +16,7 @@
 
 One booking = one client, one trip, **one** service — either a **resort** or a **package** — selected in tabs. It carries dates, members, notes, a money total, zero or more payments (each with an invoice id or an uploaded receipt), a lifecycle status, a derived payment status, an activity history, and optionally **one** calendar event.
 
-Bookings are a **separate module**, not a CRM pipeline. They link to a client (`clients` row) but never touch `crm_deals`, pipelines or stages.
+Bookings are a **separate module**, not a CRM pipeline. They link to a client (`clients` row). A booking can optionally be created from a CRM deal (see §18); it never changes deals, pipelines or stages.
 
 ```
 clients ──< bookings ──< booking_payments        (money + receipt files)
@@ -34,15 +34,15 @@ clients ──< bookings ──< booking_payments        (money + receipt files)
 3. Client as **Existing** (20 latest + search) or **New** (typed, saved straight into `clients`).
 4. Lifecycle status + payment status (two columns, one dropdown in the UI).
 5. Payments with invoice id **or** receipt upload to object storage; payment history.
-6. Superadmin assigns **any** active staff member with `menu:bookings`.
-7. "Add to calendar" once the booking is **confirmed** and **partially paid or paid**.
+6. Superadmin / superuser assigns **any** active staff member with `menu:bookings`.
+7. A booking appears on the calendar **automatically** as soon as it is **partially paid or paid** — whether its status is Pending or Confirmed. Unpaid bookings never appear. No manual "Add to calendar" button.
 8. Calendar: real `calendar_events` row with new type `booking`, opening the shared booking details drawer.
 9. "Booking" item in the calendar's Add-event menu, **disabled**, with the note *"Bookings can be created under the bookings page for now."*
-10. Activity history per booking.
+10. Full activity history per booking: **every** edit (field-level old → new), status, assignment, payment and calendar change, including automatic ones.
 
 ### Out of scope (v1)
 
-Multiple items per booking, per-item supplier cost, discounts, profit/margin, refunds and reversals, cancellation settlement (`charge_due` / `refund_pending`), reports and CSV export, charts, booking import, notifications, PDF vouchers, GST, multi-currency, editing a booking after it is cancelled, CRM deal linking, `client_activity_log` booking entries.
+Multiple items per booking, per-item supplier cost, discounts, profit/margin, refunds and reversals, cancellation settlement (`charge_due` / `refund_pending`), reports and CSV export, charts, booking import, notifications, PDF vouchers, GST, multi-currency, editing a booking after it is cancelled.
 
 ---
 
@@ -60,7 +60,9 @@ Multiple items per booking, per-item supplier cost, discounts, profit/margin, re
 | B8 | A **new** client is created immediately in `clients` (source `manual`) in the same transaction as the booking — no deferred "add as client" step. |
 | B9 | Calendar events of type `booking` are created **only** by the bookings module. `POST /calendar/events` rejects `type: 'booking'` with the required message. |
 | B10 | One calendar event per booking (`UNIQUE (booking_id) WHERE booking_id IS NOT NULL`). |
-| B11 | Add-to-calendar is offered only when `status = 'confirmed'` **and** `payment_status ∈ (partially_paid, paid)`, the acting user has `menu:calendar`, and the assigned staff also has `menu:calendar`. A **NULL assignee never blocks**. Otherwise the button is disabled with the reason. |
+| B11 | **Calendar visibility follows payment only.** A booking has a live calendar event exactly when `payment_status ∈ (partially_paid, paid)` and `status <> 'cancelled'`. `status` (Pending / Confirmed) does not matter — a pending booking with an advance shows. The event is created, restored or soft-deleted by the server in the same transaction as the payment change; there is no manual add/remove. Recording a payment does **not** change `status` (no auto-confirm). |
+| B15 | **Permissions follow the existing module pattern.** Settings grants only the `menu:bookings` menu (no per-action permissions, no change to `access` / `access_items` handling). Actions inside Bookings are decided by role + ownership in `booking-access.ts`, like `calendar.policy.ts` and `crm-access.ts`. `superuser` is treated the same as `superadmin` everywhere. |
+| B16 | **Every change is logged.** Every write path writes `booking_activity_log` rows in the same transaction, with old → new values for each changed field. Server-driven changes (payment status recompute, calendar sync) are logged too, as system effects of the user action that caused them. |
 | B12 | Bookings use optimistic locking (`version`) like `calendar_events`. |
 | B13 | No soft delete for bookings: a pending booking with no payments may be deleted; everything else is cancelled and kept. |
 | B14 | Booking users see all bookings (no per-user visibility scoping in v1). |
@@ -91,6 +93,7 @@ Money columns use Drizzle `numeric` **default string mode** (not `mode: 'number'
 | `members` | integer | NOT NULL DEFAULT 1, CHECK `BETWEEN 1 AND 500` |
 | `unit_price` | numeric(12,2) | NULL — resort per-night snapshot (NULL for packages) |
 | `total_amount` | numeric(12,2) | NOT NULL DEFAULT 0, CHECK `>= 0` |
+| `total_overridden` | boolean | NOT NULL DEFAULT false — true once a user typed the total, so date changes stop recalculating it (§5 rule 2); `totalAmount: null` resets it |
 | `notes` | text | NULL, ≤ 4000 |
 | `confirmed_at` | timestamptz | NULL |
 | `cancelled_at` / `cancelled_by` / `cancel_reason` | timestamptz / uuid / text | NULL; FK users ON DELETE SET NULL |
@@ -139,15 +142,23 @@ sum(payments) >= total_amount (or 0 total) -> 'paid'
 CHECK (invoice_id IS NOT NULL OR receipt_key IS NOT NULL)
 ```
 
-Storage: reuse `StorageService.upload(key, buffer, contentType)` and `signDownloadUrl(key, fileName)` with key `bookings/<bookingNumber>/receipts/<paymentId>-<uuid>.<ext>`; 10 MB limit, `image/png|jpeg|webp` and `application/pdf`, mirroring the reports attachment pattern (`FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } })`).
+Storage: reuse `StorageService.upload(key, buffer, contentType)` and `signDownloadUrl(key, fileName)` with key `bookings/<bookingNumber>/receipts/<uuid>.<ext>` (uploaded before the payment row exists; deleted again if the transaction fails); 10 MB limit, `image/png|jpeg|webp` and `application/pdf`, mirroring the reports attachment pattern (`FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } })`).
 
 ### 3.3 `booking_activity_log`
 
 `id`, `booking_id` (FK CASCADE), `actor_id` (FK SET NULL), `actor_name`, `action`, `meta jsonb DEFAULT '{}'`, `created_at`.
 
-`action` CHECK: `created`, `updated`, `status_changed`, `assigned`, `payment_added`, `payment_removed`, `calendar_added`, `calendar_removed`.
+`action` CHECK: `created`, `updated`, `client_changed`, `trip_changed`, `status_changed`, `payment_status_changed`, `assigned`, `payment_added`, `payment_removed`, `calendar_added`, `calendar_removed`, `calendar_updated`.
 
-`meta` examples: `{"changes":{"total_amount":["25000.00","27000.00"]}}`, `{"from":"pending","to":"confirmed"}`, `{"paymentId":12,"amount":"10000.00"}`, `{"fromUserId":null,"toUsername":"asha"}`.
+`meta` examples: `{"changes":{"total_amount":["25000.00","27000.00"],"notes":["old text","new text"]}}`, `{"from":"pending","to":"confirmed"}`, `{"from":"unpaid","to":"partially_paid","paid":"10000.00","total":"25000.00"}`, `{"paymentId":12,"amount":"10000.00","invoiceId":"INV-1042","receiptName":"receipt.jpg"}`, `{"fromUserId":null,"fromUsername":null,"toUserId":"…","toUsername":"asha"}`, `{"eventId":88,"reason":"payment_recorded"}`.
+
+Logging rules:
+
+- Every service method that writes `bookings` or `booking_payments` also writes its log rows **in the same transaction** — no write path may skip it.
+- `updated` carries **every** changed field (dates, nights, members, total, unit price, notes) with old and new values; long text such as notes is stored in full.
+- Changing the client or the resort/package is logged as `client_changed` / `trip_changed` with old and new id + label snapshot.
+- Automatic effects are logged as their own rows with `meta.system = true` and the actor of the action that caused them (e.g. a payment that flips `payment_status` and creates the calendar event writes `payment_added`, `payment_status_changed` and `calendar_added`).
+- Log rows are never updated or deleted, except by the FK cascade when a pending booking with no payments is deleted.
 
 ### 3.4 `calendar_events` changes
 
@@ -217,14 +228,12 @@ Rules: additive only; rehearse on a Neon branch; keep a down script in the PR de
 | Transition | Who | Preconditions | Effect |
 |---|---|---|---|
 | create → `pending` | any `menu:bookings` | required fields valid | `created_at`, activity `created` |
-| `pending` → `confirmed` | creator, assignee, admin, superadmin | dates valid, total ≥ 0 | `confirmed_at` set once; activity `status_changed` |
-| `pending`/`confirmed` → `cancelled` | creator, assignee, admin, superadmin | reason 1–1000 chars; not already cancelled | `cancelled_at`, `cancelled_by`, `cancel_reason`; linked calendar event → `cancelled` with `cancel_reason` |
-| payment added | creator, assignee, admin, superadmin | booking not cancelled; `amount > 0`; `paid_at ≤ today` | `payment_status` recomputed; activity `payment_added` |
-| payment removed | **superadmin only** | booking not cancelled | `payment_status` recomputed; receipt deleted from storage; activity `payment_removed` |
-| assign staff | **superadmin** | assignee active **and** holds `menu:bookings` | `assigned_user_id`; activity `assigned`; calendar event assignee updated |
-| add to calendar | creator, assignee, admin, superadmin | see B11 | event created; activity `calendar_added` |
-| remove from calendar | same | event exists and is not cancelled | event soft-deleted (`deleted_at`/`deleted_by`); activity `calendar_removed` |
-| delete booking | creator, admin, superadmin | `status = 'pending'` **and** zero payments (so there are no receipts to remove) | row, payments and log removed |
+| `pending` → `confirmed` | creator, assignee, admin, superadmin, superuser | dates valid, total ≥ 0 | `confirmed_at` set once; activity `status_changed` |
+| `pending`/`confirmed` → `cancelled` | creator, assignee, admin, superadmin, superuser | reason 1–1000 chars; not already cancelled | `cancelled_at`, `cancelled_by`, `cancel_reason`; linked calendar event → `cancelled` with `cancel_reason` |
+| payment added | creator, assignee, admin, superadmin, superuser | booking not cancelled; `amount > 0`; `paid_at ≤ today` | `payment_status` recomputed; if it becomes `partially_paid`/`paid` and no live event exists, the calendar event is created (or restored); `status` unchanged; activity `payment_added` (+ `payment_status_changed`, `calendar_added`) |
+| payment removed | **superadmin, superuser** | booking not cancelled | `payment_status` recomputed; if it drops to `unpaid`, the calendar event is soft-deleted; receipt deleted from storage; activity `payment_removed` (+ `payment_status_changed`, `calendar_removed`) |
+| assign staff | **superadmin, superuser** | assignee active **and** holds `menu:bookings` | `assigned_user_id`; activity `assigned`; calendar event assignee updated |
+| delete booking | creator, admin, superadmin, superuser | `status = 'pending'` **and** zero payments (so there are no receipts and no calendar event) | row, payments and log removed |
 
 Rules:
 
@@ -243,20 +252,21 @@ Rules:
 ```
 src/bookings/
   bookings.module.ts          imports StorageModule + ClientsModule (for findOrCreate); registered in src/app.module.ts
-  bookings.controller.ts      /bookings CRUD, status, assign, lookups, payments, calendar actions, receipt download
+  bookings.controller.ts      /bookings CRUD, status, assign, lookups, payments, receipt download
   bookings.service.ts         create/edit/status/assign/delete, booking number, payment_status recalculation
   booking-payments.service.ts payment rows, receipt upload/delete, storage keys, recompute
-  booking-calendar.service.ts create/update/cancel/soft-delete the linked calendar event (writes calendar_events directly)
+  booking-calendar.service.ts syncCalendar(tx, booking): create/restore/update/cancel/soft-delete the linked event from payment_status + status (writes calendar_events directly)
   booking-access.ts           permission helpers (isSuperRole from crm/crm-access.ts), actor checks
   booking-activity.ts         logBookingActivities(tx, entries) — mirrors clients/client-activity.ts
   booking-serializer.ts       one shaper for booking/payment rows; hides receipt_key, emits signed receipt URL only on request
-  fees.ts                     money helpers (paise comparisons)
+  money.ts                    money helpers (paise comparisons)
+  booking-dates.ts            plain-date parsing, nights, IST day bounds
   dto/
     create-booking.dto.ts  update-booking.dto.ts  booking-status.dto.ts  assign-booking.dto.ts
     create-payment.dto.ts  list-bookings.query.ts  lookup.query.ts
 ```
 
-Guards on the controller: `@UseGuards(JwtGuard, MenuAccessGuard, RolesGuard)` + `@MenuAccess('menu:bookings')`. `@Roles('superadmin')` on assign and payment-delete routes. Business checks live in services.
+Guards on the controller: `@UseGuards(JwtGuard, MenuAccessGuard, RolesGuard)` + `@MenuAccess('menu:bookings')`. `@Roles('superadmin', 'superuser')` on assign and payment-delete routes. Business checks live in services.
 
 No `booking_reports` menu, no reporting service, no views — totals are computed in the service from `booking_payments` (v1 volume is small; revisit only with evidence).
 
@@ -285,16 +295,14 @@ Money in and out as decimal strings with ≤ 2 decimals. Errors: Nest standard `
 | Method | Path | Body / query | Notes |
 |---|---|---|---|
 | GET | `/bookings` | `q`, `status[]`, `paymentStatus[]`, `tripType`, `assignedUserId`, `travelFrom`, `travelTo`, `page`, `limit` ≤ 100, `sort` (`created_at` default, `travel_start`, `booking_number`) | `{ items, total, page, pageSize, totalPages }` (same shape as `reports.service.list`). Row: number, client {id,name,phone}, trip type, resort/package label, travel dates, members, status, paymentStatus, total, paid, balance, assigned staff, hasCalendarEvent |
-| GET | `/bookings/:id` | — | Booking + payments (latest first) + `calendarEvent` + `permissions` {canEdit, canConfirm, canCancel, canAssign, canRecordPayment, canRemovePayment, canDelete, canAddToCalendar, canRemoveFromCalendar} + `addToCalendarReason` when blocked |
+| GET | `/bookings/:id` | — | Booking + payments (latest first) + `calendarEvent` (or null) + `permissions` {canEdit, canConfirm, canCancel, canAssign, canRecordPayment, canRemovePayment, canDelete} |
 | POST | `/bookings` | `{ client: {mode:'existing', clientId} \| {mode:'new', name, email?, phoneNumber?, customFields?}, tripType, resortId?, packageId?, travelStart, travelEnd, totalAmount?, members, notes?, assignedUserId?, confirm?: boolean }` | 201. `mode:'new'` creates the client in the same transaction |
 | PATCH | `/bookings/:id` | `{ version, …editable fields }` | Rules §5 |
 | POST | `/bookings/:id/status` | `{ version, action: 'confirm' \| 'cancel', reason? }` | `cancel` requires `reason` |
-| POST | `/bookings/:id/assign` | `{ version, assignedUserId }` | `@Roles('superadmin')` |
+| POST | `/bookings/:id/assign` | `{ version, assignedUserId }` | `@Roles('superadmin', 'superuser')` |
 | DELETE | `/bookings/:id` | `{ version }` | Pending + zero payments only |
-| POST | `/bookings/:id/calendar` | `{ version }` | Creates the event; 409 `CALENDAR_NOT_ALLOWED` with the reason when B11 fails |
-| DELETE | `/bookings/:id/calendar` | `{ version }` | Soft-deletes the event |
 | GET | `/bookings/:id/history` | `page` | 20 per page, `{ items, hasMore, page }` |
-| GET | `/bookings/receipts/:paymentId` | — | 302 to a short-lived signed URL (`signDownloadUrl`) |
+| GET | `/bookings/receipts/:paymentId` | — | `{ url }` — a short-lived signed URL (`signDownloadUrl`); JSON rather than a 302 because the frontend calls it with a bearer token |
 
 **Route order matters:** `GET /bookings/receipts/:paymentId`, `/lookups/*` and `/:id/history` must be declared **before** `GET /bookings/:id` in the controller, and the bookings controller must not shadow anything static. (Nest matches routes in declaration order — see `crm-deals.controller.ts` for the existing ordering style.)
 
@@ -303,7 +311,7 @@ Money in and out as decimal strings with ≤ 2 decimals. Errors: Nest standard `
 | Method | Path | Body | Notes |
 |---|---|---|---|
 | POST | `/bookings/:id/payments` | `multipart/form-data`: `amount`, `paidAt`, `invoiceId?`, `note?`, `file?` | `amount`, `paidAt` required; `invoiceId` **or** `file` required; 10 MB; png/jpeg/webp/pdf |
-| DELETE | `/bookings/:id/payments/:paymentId` | — | `@Roles('superadmin')`; deletes the storage object, recomputes status |
+| DELETE | `/bookings/:id/payments/:paymentId` | — | `@Roles('superadmin', 'superuser')`; deletes the storage object, recomputes status |
 
 `CreatePaymentDto` validates `amount` with `^\d{1,10}(\.\d{1,2})?$`, `paidAt` as `YYYY-MM-DD`, `invoiceId` ≤ 200, `note` ≤ 1000. File type/size validated in the service (served by `FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } })`).
 
@@ -342,21 +350,22 @@ Frontend behaviour: open the tab → the first 20 rows load immediately; typing 
 | `status` | `scheduled`, or `cancelled` after a booking cancellation |
 | `assignee_id` | the booking's assigned staff (may be NULL if none/deleted) |
 | `booking_id` | the booking |
-| `created_by` | the user who pressed "Add to calendar" |
+| `created_by` | the user whose payment made the booking partially paid / paid |
 | `visibility`, `priority` | NULL (already enforced by existing CHECKs for non-meeting/non-task) |
 
 ### 9.2 Rules
 
-1. **Create:** only via `POST /bookings/:id/calendar` (B11 gating). Event is created in the same transaction as the `calendar_added` activity row.
-2. **Sync:** editing dates, title source fields (client name, catalogue location) or assignee updates the event in the same transaction. If the booking's assignee loses `menu:calendar` later, the event stays but a re-add/refresh is blocked.
+1. **Create (automatic, B11):** when a payment makes `payment_status` `partially_paid` or `paid` on a non-cancelled booking (Pending or Confirmed), the server creates the event — or restores a previously soft-deleted one — in the same transaction, logging `calendar_added`. No endpoint or button for this.
+2. **Sync:** editing dates, client, trip or assignee updates the live event in the same transaction (`calendar_updated`). Calendar access of the user or assignee never blocks the event; a user without `menu:calendar` simply does not see it.
 3. **Cancel booking:** linked event → `status = 'cancelled'`, `cancel_reason = 'Booking cancelled'`. Event history gets a normal calendar log row.
-4. **Remove from calendar:** soft-delete (`deleted_at`, `deleted_by`) so calendar history is intact and the booking can be added again.
-5. **Delete a draft booking** with an event (should not happen because add-to-calendar needs `confirmed`) — the FK cascade removes the event.
+4. **Back to unpaid:** when a payment removal drops `payment_status` to `unpaid`, the event is soft-deleted (`deleted_at`, `deleted_by`) and `calendar_removed` is logged; a later payment restores it.
+5. **Delete a booking:** only pending bookings with zero payments can be deleted, so they never have a live event; the FK cascade covers any soft-deleted leftover.
 6. **Calendar API:** `POST /calendar/events` must reject `type: 'booking'` in `calendar.service.create` (before the `CAN_CREATE` lookup) with **400** and the exact message *"Bookings can be created under the bookings page for now."* — the same sentence as the disabled menu item.
 7. **Calendar UI:** `new-event-menu.jsx` adds `booking` to `ITEMS` with `allowed = false` and `NOTES.booking = 'Bookings can be created under the bookings page for now.'` (the existing pattern for unavailable types); `EVENT_TYPES['booking']` gets a label and colour in `event-meta.js`.
 8. **Opening from the calendar:** clicking a booking event opens the **shared booking details drawer** (the same component as the Bookings page) wrapped in `RequireMenuAccess menuKey="menu:bookings"`. A user without `menu:bookings` sees a permission notice instead of the drawer.
 9. **Month grid:** one dot for the booking type on every day of the travel range (`calendar-grid.jsx` renders one dot per event type), and the day panel lists the booking under its own group.
-10. **No assignee:** a booking with `assigned_user_id = NULL` is not blocked by the assignee check, and the event is created with `assignee_id = NULL` (permitted by the widened CHECK).
+10. **No assignee:** a booking with `assigned_user_id = NULL` gets an event with `assignee_id = NULL` (permitted by the widened CHECK).
+12. **Who sees it:** booking events are visible in the calendar to every user with `menu:calendar` **and** `menu:bookings` (the calendar visibility predicate gains a `type = 'booking'` branch gated on `menu:bookings`).
 11. **User deletion:** `calendar_events.assignee_id` stays `ON DELETE RESTRICT`, so deleting a staff member assigned to a booking that has a calendar event fails with the existing message *"This user still owns or is assigned calendar items. Deactivate them instead."* — expected behaviour, not a bookings bug.
 
 ### 9.3 Existing-code touch points
@@ -376,12 +385,15 @@ The details drawer has **Overview · Payments · History** tabs (same visual pat
 | Action | Row text |
 |---|---|
 | `created` | *"Booking created by <actor>"* |
-| `updated` | *"Changed <field>: <from> → <to>"* (grouped, one row per changed field) |
+| `updated` | *"Changed <field>: <from> → <to>"* (one line per changed field, every field) |
+| `client_changed` / `trip_changed` | *"Client: Asha K → Ravi M"* / *"Trip: Munnar resort → Goa package"* |
+| `payment_status_changed` | *"Payment status: Unpaid → Partially paid"* (system) |
+| `calendar_updated` | *"Calendar event updated (dates / assignee)"* (system) |
 | `status_changed` | *"Status: Pending → Confirmed"* plus any reason |
 | `assigned` | *"Assigned to <name>"* / *"Unassigned"* |
 | `payment_added` | *"Payment ₹10,000 recorded (INV-1042 / receipt.jpg)"* |
 | `payment_removed` | *"Payment ₹10,000 removed by <actor>"* |
-| `calendar_added` / `calendar_removed` | *"Added to calendar"* / *"Removed from calendar"* |
+| `calendar_added` / `calendar_removed` | *"Shown on calendar (payment recorded)"* / *"Removed from calendar (no payments)"* (system) |
 
 `actor_name` is snapshotted so entries survive user deletion. 20 per page, newest first, `{ items, hasMore, page }` — the same contract as `GET /clients/:id/history`.
 
@@ -394,12 +406,12 @@ The details drawer has **Overview · Payments · History** tabs (same visual pat
 | See list, details, history | ✔ (all bookings) | ✔ | ✔ | ✔ |
 | Create (existing or new client) | ✔ | ✔ | ✔ | ✔ |
 | Edit, confirm, cancel, record payment | creator or assignee | ✔ | ✔ | ✔ |
-| Assign staff | – | – | ✔ | confirm §17.1 |
-| Remove a payment | – | – | ✔ | confirm §17.1 |
+| Assign staff | – | – | ✔ | ✔ |
+| Remove a payment | – | – | ✔ | ✔ |
 | Delete a pending booking | creator | ✔ | ✔ | ✔ |
-| Add / remove from calendar | B11 (also needs `menu:calendar`) | ✔ | ✔ | ✔ |
+| Calendar event | automatic from payment status (B11) — nobody adds or removes it by hand | | | |
 
-Server enforcement mirrors the table; the details response returns the computed `permissions` object and `addToCalendarReason` when blocked: *"Needs confirmation"*, *"Record a payment first"*, *"You do not have calendar access"*, *"Assigned staff does not have calendar access"*.
+Settings grants only `menu:bookings` (B15). Server enforcement mirrors the table in `booking-access.ts`; the details response returns the computed `permissions` object so the UI shows only allowed actions.
 
 ---
 
@@ -438,7 +450,7 @@ Wiring:
 
 ### Details drawer
 
-Header: booking number, status + payment badges, action buttons driven by `permissions`. Body: client / trip / dates / members block, money block (total, paid, balance), an **Add to calendar** button whose tooltip explains any block reason, then tabs **Overview · Payments · History**. Payments tab lists amount, date, invoice id or receipt link, recorded by, and a remove action for superadmin.
+Header: booking number, status + payment badges, action buttons driven by `permissions`. Body: client / trip / dates / members block, money block (total, paid, balance), a read-only **On calendar / Not on calendar (no payment yet)** indicator, then tabs **Overview · Payments · History**. Payments tab lists amount, date, invoice id or receipt link, recorded by, and a remove action for superadmin / superuser.
 
 ---
 
@@ -497,7 +509,7 @@ Visual QA at 375px, 768px and 1280px against the Clients page: table from `md` u
 | Invoice id **or** receipt on every payment | Service + CHECK |
 | Receipt type (`png/jpeg/webp/pdf`) and size (10 MB) | Service |
 | Assignee active **and** holds `menu:bookings` | Service |
-| Add-to-calendar gating (B11) | Service + `permissions` in the details response |
+| Calendar event exists ⇔ partially paid / paid and not cancelled (B11) | Service, same transaction as the payment change |
 | Cancelled bookings read-only | Service |
 | Stale `version` → 409 | Service |
 
@@ -513,7 +525,7 @@ Visual QA at 375px, 768px and 1280px against the Clients page: table from `md` u
 6. A payment with no invoice id requires a receipt and vice versa; the receipt downloads from the Payments tab; a 20 MB file or an .exe is rejected with a clear message.
 7. The History tab shows create, edit, status, assignment, payment and calendar entries, newest first, paged 20 at a time.
 8. Superadmin assigns any active staff member holding `menu:bookings`; the details response and History reflect it.
-9. **Add to calendar** is disabled with the correct reason when the booking is pending, unpaid, the viewer lacks `menu:calendar`, or the assignee lacks `menu:calendar`; when enabled it creates exactly one event, visible on every travel day.
+9. An unpaid booking (pending or confirmed) is not on the calendar. Recording the first payment — even on a **pending** booking — creates exactly one event, visible on every travel day, without changing the status. Removing payments back to zero removes the event; paying again restores it.
 10. Clicking that event in the calendar opens the same booking drawer; a user without `menu:bookings` cannot open it.
 11. The calendar Add-event menu shows **Booking** greyed out with *"Bookings can be created under the bookings page for now."*; `POST /calendar/events` with `type: 'booking'` returns 400 with the same sentence.
 12. Cancelling a booking cancels its event with a reason and makes the drawer read-only.
@@ -535,7 +547,7 @@ Visual QA at 375px, 768px and 1280px against the Clients page: table from `md` u
 | 1 | `0029–0031`, `src/schema/bookings.ts`, `calendarEventTypes` | migrations apply on a Neon branch |
 | 2 | Backend core: create/edit/status/assign/delete, lookups, atomic client creation, serializer, activity log | manual API probes pass |
 | 3 | Payments + receipts (storage), `payment_status` recalculation, history endpoint | upload / download / delete verified |
-| 4 | Calendar: type, gating, event sync, `/calendar/events` rejection, calendar log | add / remove / cancel verified |
+| 4 | Calendar: type, automatic sync from payment status, `/calendar/events` rejection, calendar log | pay → shows, remove payments → hidden, cancel → cancelled |
 | 5 | Frontend: nav, list, form drawer (client + trip tabs), details drawer, payments, history | QA checklist per role |
 | 6 | Calendar UI: disabled menu note, booking dots, day panel, shared drawer | QA checklist |
 | 7 | Release: migrate, grant `menu:bookings`, smoke test | owner sign-off |
@@ -546,7 +558,23 @@ No automated test harness in v1 (the repo has none); acceptance is the manual li
 
 ## 17. Open items for the owner
 
-1. **Superuser parity.** The brief names *superadmin* for assign and payment-delete. Should `superuser` have the same rights, as it does for other super-only CRM actions?
-2. **Package total editable.** The brief says the package price is loaded from the package. Is the total editable for a negotiated price, or fixed to the catalogue value?
-3. **Payment removal.** Superadmin can remove a payment (needed for typos). Confirm, or should payments be immutable with a correction row instead?
-4. **Assignee calendar access.** Confirm the Add-to-calendar button is blocked when the **assignee** lacks `menu:calendar`, even if the acting user has it.
+1. ~~Superuser parity~~ — **resolved:** superuser = superadmin (B15).
+2. **Package total editable.** Implemented as editable (negotiated price), prefilled from the package. Confirm.
+3. **Payment removal.** Superadmin / superuser can remove a payment (needed for typos). Confirm, or should payments be immutable with a correction row instead?
+4. ~~Assignee calendar access~~ — **resolved:** no manual add; calendar follows payment status (B11).
+
+
+## 18. Bookings from CRM deals (added after sign-off)
+
+- **Button:** the CRM deal drawer has a *Bookings* section (only for users with `menu:bookings`) listing the deal's bookings and a **Create booking** button. It opens the same booking popup with the deal's client filled in and locked.
+- **Link:** `bookings.crm_deal_id` (migration `0032_booking_crm_deal.sql`), optional, `ON DELETE SET NULL`. `POST /bookings` accepts `crmDealId`; the user must be able to work with the deal under the CRM rule (pipeline manager, or the deal's assignee) and the client must be the deal's client. A deal-linked booking's client can't be changed afterwards.
+- **History:** the booking's `created` entry records the deal; the client/deal history gets a `booking_created` entry (`client_activity_log`, with `deal_id`).
+- **Back link:** the booking's Overview shows *From CRM deal* with **Open in CRM** (for users with `menu:crm`), which opens `/erp/crm?pipeline=&deal=` via the new `GET /crm/deals/:dealId`.
+- **Not done:** no automatic stage moves; `GET /bookings?crmDealId=` lists a deal's bookings.
+
+## 19. Overall booking report (added after sign-off)
+
+- **Where:** Reports menu → **Bookings** tab (`/erp/reports?view=bookings`), superadmin / superuser only; others see only daily reports.
+- **API:** `GET /bookings/report` and `GET /bookings/report/export` (`{ filename, csv }`), both `@Roles('superadmin','superuser')`. Query: `from`, `to` (≤ 3 years), `basis` = `booked` (booking date in IST, default) or `travel` (travel start), optional `tripType`, `assignedUserId` (or `none`).
+- **Numbers:** booked value, received and outstanding leave cancelled bookings out; cancelled count/value and money received on cancelled bookings are shown separately. *Received in period* is cash basis (payments by `paid_at`).
+- **Breakdowns:** by month, status, payment status, assigned staff, top 15 trips. CSV: one row per booking (max 20,000), formula-safe.

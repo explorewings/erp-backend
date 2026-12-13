@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { SQL, sql } from 'drizzle-orm';
-import { calendarEvents, calendarMeetingMembers, type CalendarEventRow } from '../schema';
+import { access, accessItems, calendarEvents, calendarMeetingMembers, type CalendarEventRow } from '../schema';
 import { isAdmin, isSuper } from './constants/roles';
 import {
   EDITABLE_TASK_STATUSES,
@@ -45,13 +45,20 @@ export class CalendarPolicy {
     const isMember = sql`EXISTS (SELECT 1 FROM ${calendarMeetingMembers} m WHERE m.event_id = ${e.id} AND m.user_id = ${viewer.id})`;
     const meeting = sql`(${e.type} = 'meeting' AND (${e.visibility} = 'open' OR ${e.createdBy} = ${viewer.id} OR ${isMember}))`;
     if (isSuper(viewer.role)) {
-      return sql`(${e.deletedAt} IS NULL AND (${e.type} IN ('task', 'followup', 'announcement') OR ${meeting}))`;
+      return sql`(${e.deletedAt} IS NULL AND (${e.type} IN ('task', 'followup', 'announcement', 'booking') OR ${meeting}))`;
     }
+    // Booking events (docs/booking-plan.md §9.2): everyone who can open Bookings sees them,
+    // using the same rule as AccessService.hasMenuAccess (active menu item + explicit grant).
+    const canSeeBookings = sql`EXISTS (
+      SELECT 1 FROM ${access} a JOIN ${accessItems} i ON i.code = a.code
+      WHERE a.user_id = ${viewer.id} AND a.code = 'menu:bookings' AND a.allowed = true
+        AND i.type = 'menu' AND i.is_active = true)`;
     return sql`(${e.deletedAt} IS NULL AND (
-      ${e.createdBy} = ${viewer.id}
+      (${e.type} <> 'booking' AND ${e.createdBy} = ${viewer.id})
       OR (${e.type} IN ('task', 'followup') AND ${e.assigneeId} = ${viewer.id})
       OR ${e.type} = 'announcement'
       OR ${meeting}
+      OR (${e.type} = 'booking' AND ${canSeeBookings})
     ))`;
   }
 
@@ -112,7 +119,10 @@ export class CalendarPolicy {
   permissions(row: CalendarEventRow, viewer: Viewer, now = new Date()): Permissions {
     let result: Omit<Permissions, 'allowedStatuses' | 'requiredFieldsByStatus'>;
 
-    if (row.type === 'task') {
+    if (row.type === 'booking') {
+      // Managed only by the bookings module; read-only in the calendar.
+      result = { canEdit: false, canReassign: false, canDelete: false, editableFields: [], actions: [] };
+    } else if (row.type === 'task') {
       const status = this.effectiveStatus(row, now) as TaskStatus;
       const owner = row.createdBy === viewer.id || isSuper(viewer.role);
       const editable = owner && EDITABLE_TASK_STATUSES.includes(status);
