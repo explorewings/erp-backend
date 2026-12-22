@@ -1,4 +1,13 @@
-# Explore Wings - New Architecture (Neon S3 Migration)
+# Explore Wings - Architecture
+
+> **Hosting update (22 Dec 2026):** the database and images moved from Neon to **Prisma Postgres**
+> (Frankfurt, PostgreSQL 17) and **Prisma Object Store** (S3-compatible, endpoint `https://t3.storage.dev`,
+> region `auto`). Neon was suspended after its free plan ran out of compute hours. Resorts (169) and
+> packages (8) were re-imported from the original Supabase data, with their 530 images; the other ERP
+> data was test data and was not carried over. Both backends use the direct connection string
+> (`db.prisma.io`), because the background jobs use session advisory locks that the pooled
+> connection does not keep. The sections below describe the original Supabase-to-Neon move and still
+> apply to the schema and storage design; read "Neon" in them as the hosting provider at the time.
 
 ## Overview
 
@@ -74,7 +83,7 @@ per project; store them in the backend's environment/secret manager and never in
 | `AWS_ACCESS_KEY_ID` | *(set via environment — not committed)* |
 | `AWS_SECRET_ACCESS_KEY` | *(set via environment — not committed)* |
 
-**Bucket Name**: `assets`
+**Bucket Name**: set by `S3_BUCKET` (was `assets` on Neon; the Prisma bucket has a generated name). Each `images` row stores the bucket it lives in.
 
 ---
 
@@ -87,14 +96,15 @@ for images. All connection details and credentials come from the environment; th
 lists the keys, not their values.
 
 ```env
-DATABASE_URL=<Neon pooled connection string>
-DATABASE_URL_UNPOOLED=<Neon direct connection string>
+DATABASE_URL=<Prisma Postgres direct connection string>
+DATABASE_URL_UNPOOLED=<same direct connection string>
 PORT=3000
 
-AWS_ENDPOINT_URL_S3=<Neon S3 endpoint URL>
-AWS_ACCESS_KEY_ID=<Neon-issued access key>
-AWS_SECRET_ACCESS_KEY=<Neon-issued secret key>
-AWS_REGION=<bucket region>
+AWS_ENDPOINT_URL_S3=https://t3.storage.dev
+AWS_ACCESS_KEY_ID=<Prisma bucket access key>
+AWS_SECRET_ACCESS_KEY=<Prisma bucket secret key>
+AWS_REGION=auto
+S3_BUCKET=<Prisma bucket name>
 ```
 
 Store these in `.env` locally and in the deployment platform's secret manager — never in the repo.
@@ -211,7 +221,7 @@ resorts/87cd74a7-4566-4cae-9f80-76b8d11c89c3/1.avif
 
 ## Security Considerations
 
-1. **S3 Access**: Neon S3 is **not public-read**. All images require presigned URLs.
+1. **S3 Access**: the bucket is **not public-read**. All images require presigned URLs.
 2. **URL Exposure**: Presigned URLs contain signed credentials and should not be logged.
 3. **Backend Trust**: Image URLs are minted server-side only; never expose S3 credentials to frontend.
 4. **Rate Limiting**: Consider implementing rate limiting for presigned URL generation.

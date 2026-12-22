@@ -1,7 +1,7 @@
 # erpnestbackend
 
 NestJS API for the ExploreWings ERP. Uses Drizzle ORM over the shared ExploreWings
-Neon Postgres database, and is the auth backend for the `erpfrontend` login.
+Prisma Postgres database (images in Prisma Object Store), and is the auth backend for the `erpfrontend` login.
 
 ## Endpoints (base path `/rest/v1`)
 

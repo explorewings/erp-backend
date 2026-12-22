@@ -16,7 +16,7 @@ export type UploadedObject = {
 };
 
 /**
- * Thin wrapper over the S3-compatible Neon Object Storage bucket.
+ * Thin wrapper over the S3-compatible Prisma Object Store bucket.
  *
  * - `upload()` stores an object (migration + future upload endpoint).
  * - `signGetUrl()` mints a presigned GET URL so images can be served from a
