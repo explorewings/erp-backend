@@ -69,8 +69,8 @@ export class BookingsController {
 
   @Get('lookups/staff')
   @Roles('superadmin', 'superuser')
-  lookupStaff() {
-    return this.bookings.lookupStaff();
+  lookupStaff(@Query() query: LookupQuery) {
+    return this.bookings.lookupStaff(query);
   }
 
   /** A short-lived signed download link for a payment's receipt. */

@@ -366,13 +366,16 @@ export class BookingsService {
   }
 
   /** Active users who can open Bookings (same rule as AccessService.hasMenuAccess). */
-  async lookupStaff() {
-    return this.db
+  /** Every bookable user by default; `q` searches username / email, `limit` caps the list. */
+  async lookupStaff(query: LookupQuery = {}) {
+    const term = query.q ? likeTerm(query.q) : null;
+    const rows = this.db
       .select({ id: users.id, username: users.username, email: users.email, role: users.role })
       .from(users)
       .where(
         and(
           eq(users.status, 'active'),
+          term ? or(ilike(users.username, term), ilike(users.email, term)) : undefined,
           sql`(${users.role} IN ('superadmin', 'superuser') OR EXISTS (
             SELECT 1 FROM access a JOIN access_items i ON i.code = a.code
             WHERE a.user_id = ${users.id} AND a.code = 'menu:bookings' AND a.allowed = true
@@ -380,6 +383,7 @@ export class BookingsService {
         ),
       )
       .orderBy(asc(users.username));
+    return query.limit ? rows.limit(query.limit) : rows;
   }
 
   // ----------------------------------------------------------------- writes
