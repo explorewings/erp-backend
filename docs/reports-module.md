@@ -4,26 +4,28 @@
 
 Reports is an independent daily-reporting module. The top-level **Reports** menu appears directly below **Packages** and opens `/erp/reports`. The menu is registered as `menu:reports`; superadmins and superusers can grant or remove it in **Settings → Permissions**.
 
-The module does not link to Clients, CRM, Calendar, Packages, or other business records. Its only foreign key is `created_by → users.id`.
+Reports remain independent records with only `created_by → users.id` as a foreign key. When the author has Bookings access, a report can also attach a generated CSV snapshot of bookings they created on the report date; no booking data is copied into the report database row.
 
 ## Report fields
 
-- **Report date** — the date the report covers. It defaults to today in the form, and neither the UI nor the server limits it, so past and future dates are both accepted.
+- **Report date** — the date the report covers. It defaults to today; valid past dates are allowed, but future dates and configured off days are rejected.
 - **Submitted at** — set by the database (`DEFAULT now()`) when the report is created and never changed afterwards. It is the authoritative submission time and the start of the edit window.
 - **Updated at** — set when the report or its remarks change.
 - **Edited at** — set when the report's content (date, points, or attachment) actually changes after submission, by the submitter or an elevated user. Saving unchanged content or changing remarks does not set it. When set, the card and the report drawer show an **Edited** tag next to the submission time, like WhatsApp; hovering it shows when. Only the latest edit time is kept; there is no edit history.
 - **Created by** — the authenticated user; the client cannot choose or override it. If that user is later deleted, the column becomes `NULL` (`ON DELETE SET NULL`) and the UI shows "Unknown user".
 - **Reports** — a JSONB array of pointwise text entries: 1 to 100 points, each trimmed and 1 to 5000 characters long.
-- **Attachment** — optional, either one URL or one uploaded file, never both.
+- **Attachment** — optional, one of a URL, an uploaded file, or a generated bookings CSV.
   - URLs must be `http` or `https` and at most 2048 characters.
   - Files go to the existing private S3-compatible storage under `reports/<uuid>-<file name>`. They are limited to 10 MB and to these MIME types (as reported by the upload): PDF, Word (`.doc`/`.docx`), Excel (`.xls`/`.xlsx`), CSV, plain text, JPEG, PNG, and WebP.
+  - The **Bookings** attachment option gathers the signed-in author's bookings created on the report date (in `REPORTS_TIMEZONE`) and attaches them as `bookings-YYYY-MM-DD.csv`. It uses the same private file storage and download flow as an uploaded CSV. The CSV is a snapshot; it does not change if the booking is edited later.
   - A database check constraint keeps the attachment columns consistent with the attachment type.
 - **Remarks** — nullable reviewer comments, up to 4000 characters, editable only by superadmin and superuser. Blank remarks are saved as `NULL`.
 
 ## Access and editing
 
 - The roles that can use Reports are staff, admin, superadmin, and superuser.
-- Staff and admins can submit reports and see only their own. Superadmin and superuser see everyone's. Both use 100-report server-side pages, newest `submittedAt` first.
+- Staff and admins can submit reports and see only their own. Superadmin and superuser see everyone's and can submit their own reports too. Both use 100-report server-side pages, newest `submittedAt` first.
+- The Bookings attachment tab is shown only when the user has `menu:bookings` access. Its lookup is scoped to bookings whose `created_by` is the current user; it never includes bookings merely assigned to them.
 - Each person can submit only one report per report date. A database unique constraint on `(created_by, report_date)` enforces this. The API returns `409 Conflict` ("You already submitted a report for this date.") on a second submission, or on an edit that moves a report to a date that already has one.
 - A submitter can edit or delete their own report only during the first 15 minutes after `submittedAt`. The server enforces the deadline; the UI shows Edit and Delete only inside the same window.
 - Superadmin and superuser can view, edit, and delete any report at any time and add or clear remarks. Remarks have no time limit.
@@ -53,7 +55,7 @@ Reports writes to the shared notification bell:
 
 ## Page layout
 
-The filters, **New report** and the settings icon sit in the shared `PageBar` (`pinned`) and stay in place while the reports scroll, on phones and on desktop. On phones the bar is a white strip directly under the header and the filters and **New report** show icons only. The bar stays visible behind the report drawer, so opening the form no longer shifts the page.
+The Reports page is one daily-report feed for every role: filters, **New report** and settings sit in the shared `PageBar` (`pinned`) above the report cards. There are no report-type tabs or KPI/team-summary dashboard on this page. On phones the bar is a white strip directly under the header and filters / **New report** show icons only. The bar stays visible behind the report drawer, so opening the form no longer shifts the page.
 
 ## API
 
@@ -69,6 +71,8 @@ All endpoints are under `/rest/v1/reports` and need a valid JWT.
 | `PATCH` | `/reports/:id` | Staff/admin and elevated roles | Edit within the submitter's 15-minute window; elevated roles can edit any report. Same fields as `POST`, plus `attachmentMode: keep` to leave the current attachment unchanged. A replaced or removed file is deleted from storage |
 | `PATCH` | `/reports/:id/remarks` | Superadmin/superuser | Add or clear reviewer remarks (JSON body `{ "remarks": string \| null }`) |
 | `DELETE` | `/reports/:id` | Staff/admin and elevated roles | Delete within the submitter's 15-minute window; elevated roles can delete any report. Also removes an uploaded file from storage |
+
+The report form's Bookings option uses `GET /bookings/created-by-me?date=YYYY-MM-DD` (requires `menu:bookings`) to load the author's bookings for that date. It exports booking number, client, trip, travel dates, member count, totals, payment status and lifecycle status as a CSV and submits it through the normal report-file attachment flow.
 
 Each report in a response contains `id`, `reportDate`, `reports`, `createdBy`, `createdByUsername`, `submittedAt`, `updatedAt`, `editedAt` (or `null`), `attachment`, and `remarks`. A URL attachment comes back as `{ type: 'url', url }`. A file attachment comes back as `{ type: 'file', url, name, contentType, size }`, where `url` is a pre-signed download link. Its lifetime comes from `S3_PRESIGN_TTL_SECONDS` (7 days by default). If a report is saved or deleted but its old file could not be removed from storage, the response includes a `cleanupWarning`.
 

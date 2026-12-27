@@ -71,6 +71,26 @@ export class CreatePaymentDto {
   note?: string;
 }
 
+export class BookingHistoryQuery {
+  @Type(() => Number)
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  page?: number;
+
+  @IsOptional()
+  @IsIn(['all', 'payments', 'updates'])
+  filter?: 'all' | 'payments' | 'updates';
+}
+
+export class AddBookingRemarkDto {
+  @Transform(trim)
+  @IsString()
+  @MinLength(1)
+  @MaxLength(4000)
+  remark!: string;
+}
+
 export class ListBookingsQuery {
   @Transform(trimOrUndefined)
   @IsOptional()

@@ -120,6 +120,7 @@ export const BOOKING_ACTIVITY_ACTIONS = [
   'assigned',
   'payment_added',
   'payment_removed',
+  'remark_added',
   'calendar_added',
   'calendar_removed',
   'calendar_updated',

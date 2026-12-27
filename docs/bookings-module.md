@@ -186,54 +186,9 @@ Visibility (v1): everyone with `menu:bookings` sees all bookings. Restricting st
 - Client detail page: "Bookings" tab, and a "New booking" button that prefills the client.
 - Calendar: toggleable "Bookings" layer, read-only bars from `travel_start` to `travel_end`, colour by status, click opens the booking.
 
-## Booking reports
+## Reports
 
-The existing **Reports** module (`src/reports`, `menu:reports`) is a staff **daily work report**: each person writes points for a date, optionally attaches a file, and superadmin/superuser add remarks. It stores free text, not business figures, and links to no other module. Booking reports are a different thing (figures calculated from `bookings` and `booking_payments`), so they live in the Bookings module as a **Reports** tab at `/erp/bookings/reports`, not inside daily reports.
-
-No new tables: every report is a read-only query over `bookings`, `booking_payments`, `clients`, `users`, `tour_packages` and `resorts`, excluding soft-deleted bookings.
-
-### Reports in v1
-
-| Report | Shows | Filters | Date basis |
-|---|---|---|---|
-| **Summary** (cards) | Bookings count by status; gross (`total_amount`), discount, net; collected; outstanding balance; cancellations | Date range, staff, status | Booking `created_at` |
-| **Bookings register** | One row per booking: number, client, title, travel dates, pax, net, paid, balance, status, owner, created | Date range, status, staff, package / resort | Booking `created_at` or `travel_start` (toggle) |
-| **Payments collected** | One row per payment: date, booking, client, amount, method, reference, recorded by; totals by method | Date range, method, staff | `paid_on` |
-| **Outstanding balances** | Confirmed bookings with `balance > 0`, sorted by `travel_start`; days to travel | Staff, travel date range | `travel_start` |
-| **Upcoming departures** | Confirmed bookings starting in the next N days (default 7) | Days ahead, staff | `travel_start` |
-| **By staff** | Per owner: bookings, confirmed, cancelled, net value, collected | Date range | Booking `created_at` |
-| **By package / resort** | Per package or resort: bookings, pax, net value | Date range | Booking `created_at` |
-| **Cancellations** | Cancelled bookings with reason, who cancelled, amount paid / refunded | Date range | Status change time (from the activity log) |
-
-Every report can be exported to **CSV** (same filters, no pagination cap, streamed). PDF/Excel export is a later option.
-
-### Access
-
-- New access item `menu:booking_reports` ("Booking reports"), granted in Settings → Permissions like other menus. Superadmin and superuser bypass, as everywhere else.
-- Staff and admins with the grant see **only bookings they own** (`assigned_user_id` or, if unassigned, `created_by`); the staff filter is ignored for them (same rule as daily reports' user filter). Superadmin and superuser see everyone.
-
-### Endpoints
-
-All under `/rest/v1/bookings/reports`, guarded by `menu:booking_reports`. Common query params: `from`, `to` (`YYYY-MM-DD`, IST, inclusive), `userId`, `status`, `packageId`, `resortId`, `format=json|csv`.
-
-| Method | Path |
-|---|---|
-| GET | `/bookings/reports/summary` |
-| GET | `/bookings/reports/register?dateBasis=created\|travel&page=&limit=` |
-| GET | `/bookings/reports/payments` |
-| GET | `/bookings/reports/outstanding` |
-| GET | `/bookings/reports/upcoming?days=7` |
-| GET | `/bookings/reports/by-staff` |
-| GET | `/bookings/reports/by-catalogue` |
-| GET | `/bookings/reports/cancellations` |
-
-Rules: `from`/`to` required except for `outstanding` and `upcoming`; range at most 366 days; dates use the Reports timezone (`REPORTS_TIMEZONE`, default `Asia/Kolkata`) via `reports/report-time.ts` so "today" matches daily reports. Money totals are summed in SQL as `numeric` and returned as strings to avoid float rounding.
-
-Backend files: `bookings/booking-reports.controller.ts`, `bookings/booking-reports.service.ts`, `bookings/dto/booking-report.query.ts`. Indexes already planned on `bookings` cover these queries; add `booking_payments (paid_on)` and `booking_payments (booking_id)`.
-
-### Optional link to daily reports (later)
-
-When a staff member opens **New report**, show a read-only hint "Today you created N bookings and recorded ₹X in payments" so they can copy it into their points. No change to the `reports` table.
+The separate **Reports** module (`src/reports`, `menu:reports`) is for staff daily work reports. Booking analytics and aggregate booking reports are not included in the current Bookings module. Daily reports can attach a CSV snapshot of the signed-in author's bookings created on the report date.
 
 ## Phases
 

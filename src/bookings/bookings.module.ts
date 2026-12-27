@@ -8,13 +8,12 @@ import { CrmModule } from '../crm/crm.module';
 import { StorageModule } from '../storage/storage.module';
 import { BookingCalendarService } from './booking-calendar.service';
 import { BookingPaymentsService } from './booking-payments.service';
-import { BookingReportService } from './booking-report.service';
 import { BookingsController } from './bookings.controller';
 import { BookingsService } from './bookings.service';
 
 @Module({
   controllers: [BookingsController],
-  providers: [RolesGuard, BookingsService, BookingPaymentsService, BookingCalendarService, BookingReportService],
+  providers: [RolesGuard, BookingsService, BookingPaymentsService, BookingCalendarService],
   imports: [
     AccessModule,
     ClientsModule,

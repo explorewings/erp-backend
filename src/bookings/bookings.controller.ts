@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -23,14 +24,14 @@ import { BookingPaymentsService, RECEIPT_MAX_BYTES, type UploadedReceipt } from 
 import { BookingsService } from './bookings.service';
 import {
   AssignBookingDto,
+  AddBookingRemarkDto,
+  BookingHistoryQuery,
   BookingStatusDto,
   CreatePaymentDto,
   ListBookingsQuery,
   LookupQuery,
   VersionDto,
 } from './dto/booking-actions.dto';
-import { BookingReportService } from './booking-report.service';
-import { BookingReportQuery } from './dto/booking-report.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { UpdateBookingDto } from './dto/update-booking.dto';
 
@@ -47,7 +48,6 @@ export class BookingsController {
   constructor(
     private readonly bookings: BookingsService,
     private readonly payments: BookingPaymentsService,
-    private readonly reportService: BookingReportService,
   ) {}
 
   // ---------------------------------------------------------------- lookups
@@ -74,33 +74,21 @@ export class BookingsController {
   }
 
   /** A short-lived signed download link for a payment's receipt. */
-  /** Overall booking report (Reports → Bookings). */
-  @Get('report')
-  @Roles('superadmin', 'superuser')
-  report(@Query() query: BookingReportQuery) {
-    return this.reportService.report(query);
-  }
-
-  /** Every user, for the report's Staff filter (includes inactive and former staff). */
-  @Get('report/staff')
-  @Roles('superadmin', 'superuser')
-  reportStaff() {
-    return this.reportService.staffOptions();
-  }
-
-  /** The report's bookings as CSV: `{ filename, csv }`. */
-  @Get('report/export')
-  @Roles('superadmin', 'superuser')
-  exportReport(@Query() query: BookingReportQuery) {
-    return this.reportService.exportCsv(query);
-  }
-
   @Get('receipts/:paymentId')
   async receipt(@Param('paymentId', ParseIntPipe) paymentId: number) {
     return { url: await this.payments.receiptUrl(paymentId) };
   }
 
   // --------------------------------------------------------------- bookings
+
+  @Get('created-by-me')
+  @Roles('staff', 'admin', 'superadmin', 'superuser')
+  createdByMeOnDate(@Req() req: AuthedRequest, @Query('date') date?: string) {
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      throw new BadRequestException('date must use the YYYY-MM-DD format.');
+    }
+    return this.bookings.createdByMeOnDate(req.user, date);
+  }
 
   @Get()
   list(@Req() req: AuthedRequest, @Query() query: ListBookingsQuery) {
@@ -114,8 +102,18 @@ export class BookingsController {
   }
 
   @Get(':id/history')
-  history(@Param('id', ParseIntPipe) id: number, @Query('page') page?: string) {
-    return this.bookings.history(id, Number(page) || 1);
+  history(@Param('id', ParseIntPipe) id: number, @Query() query: BookingHistoryQuery) {
+    return this.bookings.history(id, query);
+  }
+
+  @Post(':id/remarks')
+  @HttpCode(201)
+  addRemark(
+    @Req() req: AuthedRequest,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: AddBookingRemarkDto,
+  ) {
+    return this.bookings.addRemark(req.user, id, dto.remark);
   }
 
   @Get(':id')

@@ -6,7 +6,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, desc, eq, ilike, inArray, isNotNull, or, sql, type SQL } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, inArray, isNotNull, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { AccessService } from '../access/access.service';
 import { logClientActivity } from '../clients/client-activity';
@@ -25,6 +25,7 @@ import {
   resorts,
   tourPackages,
   users,
+  type BookingActivityAction,
   type BookingRow,
   type BookingTripType,
   type NewBookingRow,
@@ -32,9 +33,15 @@ import {
 import { bookingPermissions, canWorkOn, isSuper, type BookingActor } from './booking-access';
 import { logBookingActivities, type BookingActivityEntry, type DbOrTx } from './booking-activity';
 import { BookingCalendarService, type CalendarSyncReason } from './booking-calendar.service';
-import { businessYear, nightsBetween, parsePlainDate } from './booking-dates';
+import { BOOKINGS_TIMEZONE, businessYear, nightsBetween, parsePlainDate } from './booking-dates';
 import { BookingClientDto } from './dto/booking-client.dto';
-import { AssignBookingDto, BookingStatusDto, ListBookingsQuery, LookupQuery } from './dto/booking-actions.dto';
+import {
+  AssignBookingDto,
+  BookingHistoryQuery,
+  BookingStatusDto,
+  ListBookingsQuery,
+  LookupQuery,
+} from './dto/booking-actions.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { UpdateBookingDto } from './dto/update-booking.dto';
 import { formatInr, fromPaise, normaliseMoney, paymentStatusFor, toPaise } from './money';
@@ -52,8 +59,9 @@ type ResolvedTrip = {
   packagePrice: string | null;
 };
 
-const HISTORY_PAGE_SIZE = 20;
+const HISTORY_PAGE_SIZE = 100;
 const LOOKUP_LIMIT = 20;
+const PAYMENT_HISTORY_ACTIONS: BookingActivityAction[] = ['payment_added', 'payment_removed', 'payment_status_changed'];
 
 /** `%term%` with LIKE wildcards escaped. */
 const likeTerm = (value: string) => `%${value.replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
@@ -188,6 +196,43 @@ export class BookingsService {
     };
   }
 
+  async createdByMeOnDate(user: BookingActor, date: string) {
+    parsePlainDate(date, 'Booking date');
+    const rows = await this.db
+      .select({
+        id: bookings.id,
+        bookingNumber: bookings.bookingNumber,
+        tripTitle: bookings.tripTitle,
+        tripType: bookings.tripType,
+        clientName: clients.name,
+        travelStart: bookings.travelStart,
+        travelEnd: bookings.travelEnd,
+        members: bookings.members,
+        totalAmount: bookings.totalAmount,
+        paid: paidSum,
+        status: bookings.status,
+        paymentStatus: bookings.paymentStatus,
+      })
+      .from(bookings)
+      .innerJoin(clients, eq(clients.id, bookings.clientId))
+      .where(
+        and(
+          eq(bookings.createdBy, user.id),
+          sql`(${bookings.createdAt} AT TIME ZONE ${BOOKINGS_TIMEZONE})::date = ${date}::date`,
+        ),
+      )
+      .orderBy(asc(bookings.createdAt), asc(bookings.id));
+
+    return rows.map((row) => {
+      const paid = normaliseMoney(row.paid);
+      return {
+        ...row,
+        paid,
+        balance: fromPaise(Math.max(0, toPaise(row.totalAmount) - toPaise(paid))),
+      };
+    });
+  }
+
   async findOne(user: BookingActor, id: number) {
     const assignee = alias(users, 'assignee');
     const creator = alias(users, 'creator');
@@ -293,33 +338,68 @@ export class BookingsService {
     };
   }
 
-  async history(id: number, rawPage = 1) {
+  async history(id: number, query: BookingHistoryQuery) {
     await this.assertExists(id);
-    const page = Math.max(1, Number(rawPage) || 1);
+    const page = query.page ?? 1;
+    const conditions = [eq(bookingActivityLog.bookingId, id)];
+    if (query.filter === 'payments') {
+      conditions.push(inArray(bookingActivityLog.action, PAYMENT_HISTORY_ACTIONS));
+    } else if (query.filter === 'updates') {
+      conditions.push(notInArray(bookingActivityLog.action, PAYMENT_HISTORY_ACTIONS));
+    }
+    const where = and(...conditions);
     const actor = alias(users, 'actor');
-    const rows = await this.db
-      .select({
-        id: bookingActivityLog.id,
-        action: bookingActivityLog.action,
-        meta: bookingActivityLog.meta,
-        createdAt: bookingActivityLog.createdAt,
-        actorId: bookingActivityLog.actorId,
-        actorName: sql<string | null>`COALESCE(${actor.username}, ${bookingActivityLog.actorName})`,
-      })
-      .from(bookingActivityLog)
-      .leftJoin(actor, eq(actor.id, bookingActivityLog.actorId))
-      .where(eq(bookingActivityLog.bookingId, id))
-      .orderBy(desc(bookingActivityLog.createdAt), desc(bookingActivityLog.id))
-      .limit(HISTORY_PAGE_SIZE + 1)
-      .offset((page - 1) * HISTORY_PAGE_SIZE);
+    const [rows, [{ total }]] = await Promise.all([
+      this.db
+        .select({
+          id: bookingActivityLog.id,
+          action: bookingActivityLog.action,
+          meta: bookingActivityLog.meta,
+          createdAt: bookingActivityLog.createdAt,
+          actorId: bookingActivityLog.actorId,
+          actorName: sql<string | null>`COALESCE(${actor.username}, ${bookingActivityLog.actorName})`,
+        })
+        .from(bookingActivityLog)
+        .leftJoin(actor, eq(actor.id, bookingActivityLog.actorId))
+        .where(where)
+        .orderBy(desc(bookingActivityLog.createdAt), desc(bookingActivityLog.id))
+        .limit(HISTORY_PAGE_SIZE)
+        .offset((page - 1) * HISTORY_PAGE_SIZE),
+      this.db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(bookingActivityLog)
+        .where(where),
+    ]);
     return {
-      items: rows.slice(0, HISTORY_PAGE_SIZE).map(({ actorId, actorName, ...row }) => ({
+      items: rows.map(({ actorId, actorName, ...row }) => ({
         ...row,
         actor: actorName ? { id: actorId, username: actorName } : null,
       })),
-      hasMore: rows.length > HISTORY_PAGE_SIZE,
+      total,
       page,
+      pageSize: HISTORY_PAGE_SIZE,
+      totalPages: Math.ceil(total / HISTORY_PAGE_SIZE),
+      hasMore: page * HISTORY_PAGE_SIZE < total,
     };
+  }
+
+  async addRemark(user: BookingActor, id: number, remark: string) {
+    await this.db.transaction(async (tx) => {
+      const row = await this.lock(tx, id);
+      if (row.status === 'cancelled') {
+        throw new BadRequestException('Cancelled bookings cannot be changed.');
+      }
+      if (!canWorkOn(user, row)) {
+        throw new ForbiddenException('Only the creator, the assigned staff or an admin can update this booking.');
+      }
+      await logBookingActivities(tx, [{
+        bookingId: id,
+        actorId: user.id,
+        action: 'remark_added',
+        meta: { remark },
+      }]);
+    });
+    return { ok: true };
   }
 
   // ---------------------------------------------------------------- lookups
