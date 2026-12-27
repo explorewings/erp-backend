@@ -21,6 +21,7 @@ import {
   calendarEvents,
   clients,
   crmDeals,
+  images,
   crmPipelines,
   resorts,
   tourPackages,
@@ -42,6 +43,7 @@ import {
   ListBookingsQuery,
   LookupQuery,
 } from './dto/booking-actions.dto';
+import { StorageService } from '../storage/storage.service';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { UpdateBookingDto } from './dto/update-booking.dto';
 import { formatInr, fromPaise, normaliseMoney, paymentStatusFor, toPaise } from './money';
@@ -82,6 +84,7 @@ export class BookingsService {
     private readonly access: AccessService,
     private readonly calendar: BookingCalendarService,
     private readonly crm: CrmService,
+    private readonly storage: StorageService,
   ) {}
 
   // ------------------------------------------------------------------ reads
@@ -248,9 +251,13 @@ export class BookingsService {
         cancelledByUsername: canceller.username,
         crmPipelineId: crmDeals.pipelineId,
         crmPipelineName: crmPipelines.name,
+        resortImage1Id: resorts.image1Id,
+        packageImage1Id: tourPackages.image1Id,
       })
       .from(bookings)
       .innerJoin(clients, eq(clients.id, bookings.clientId))
+      .leftJoin(resorts, eq(resorts.id, bookings.resortId))
+      .leftJoin(tourPackages, eq(tourPackages.id, bookings.packageId))
       .leftJoin(crmDeals, eq(crmDeals.id, bookings.crmDealId))
       .leftJoin(crmPipelines, eq(crmPipelines.id, crmDeals.pipelineId))
       .leftJoin(assignee, eq(assignee.id, bookings.assignedUserId))
@@ -294,6 +301,11 @@ export class BookingsService {
         .limit(1),
     ]);
 
+    const imageId = b.tripType === 'resort' ? row.resortImage1Id : row.packageImage1Id;
+    const [image] = imageId
+      ? await this.db.select({ key: images.key }).from(images).where(eq(images.id, imageId)).limit(1)
+      : [];
+    const tripImage = image?.key ? await this.storage.signGetUrl(image.key) : null;
     const paidPaise = payments.reduce((sum, payment) => sum + toPaise(payment.amount), 0);
     return {
       id: b.id,
@@ -301,6 +313,7 @@ export class BookingsService {
       client: { id: b.clientId, name: row.clientName, email: row.clientEmail, phone: row.clientPhone },
       tripType: b.tripType,
       tripTitle: b.tripTitle,
+      tripImage,
       resortId: b.resortId,
       packageId: b.packageId,
       inCatalogue: b.tripType === 'resort' ? b.resortId !== null : b.packageId !== null,
