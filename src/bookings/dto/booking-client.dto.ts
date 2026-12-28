@@ -40,4 +40,13 @@ export class BookingClientDto {
   @IsOptional()
   @IsObject()
   customFields?: Record<string, string>;
+
+  /**
+   * mode = new: the existing client the form's contact check showed (null when
+   * it showed none). Creating refuses if the contact now resolves differently.
+   */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  matchedClientId?: number | null;
 }

@@ -16,6 +16,7 @@ import {
   CrmPipelineActivityAction,
   users,
 } from '../schema';
+import { followDealOwners } from '../bookings/booking-deal-owner';
 import { logClientActivities } from '../clients/client-activity';
 import { CrmUser } from './crm-access';
 import {
@@ -496,6 +497,7 @@ export class CrmAssignmentService {
           FROM (VALUES ${values}) AS v(deal_id, user_id)
           WHERE d.id = v.deal_id AND d.pipeline_id = ${pipelineId}
         `);
+        await followDealOwners(tx, assignments.map(({ dealId }) => dealId), user.id, 'deal_owner_changed');
       }
 
       const [{ remaining }] = await tx
@@ -579,6 +581,7 @@ export class CrmAssignmentService {
           .update(crmDeals)
           .set({ assignedUserId: null, assignmentSource: null, updatedAt: new Date() })
           .where(inArray(crmDeals.id, batch.map(({ id }) => id)));
+        await followDealOwners(tx, batch.map(({ id }) => id), user.id, 'deal_owner_changed');
       }
 
       const [{ remaining }] = await tx

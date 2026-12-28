@@ -5,6 +5,7 @@ import { bookings, clientActivityLog, clientImports, clients, users } from '../s
 import { isUniqueViolation } from '../crm/db-errors';
 import { logClientActivity } from './client-activity';
 import { CreateClientDto } from './dto/create-client.dto';
+import { clientVisibilityCondition, type ClientAccessActor } from './client-visibility';
 
 /** Fields the list returns, plus provenance for the details History tab. */
 const clientWithProvenance = {
@@ -42,7 +43,10 @@ const contactKeys = ({ email, phoneNumber }: Contact) => ({
 export class ClientsService {
   constructor(@Inject(DRIZZLE) private readonly db: DrizzleDb) {}
 
-  async list(params: { search?: string; page?: number; pageSize?: number; importId?: number }) {
+  async list(
+    params: { search?: string; page?: number; pageSize?: number; importId?: number },
+    user: ClientAccessActor,
+  ) {
     const page = Math.max(1, Number(params.page) || 1);
     const pageSize = Math.min(100, Math.max(1, Number(params.pageSize) || 100));
     // `%` and `_` typed by the user are literal.
@@ -54,11 +58,11 @@ export class ClientsService {
           ilike(clients.phoneNumber, `%${term}%`),
         )
       : undefined;
-    const where = params.importId
-      ? searchFilter
-        ? and(eq(clients.importId, params.importId), searchFilter)
-        : eq(clients.importId, params.importId)
-      : searchFilter;
+    const where = and(
+      params.importId ? eq(clients.importId, params.importId) : undefined,
+      searchFilter,
+      clientVisibilityCondition(user),
+    );
 
     const countRows = await this.db
       .select({ count: sql<number>`count(*)::int` })
@@ -101,6 +105,40 @@ export class ClientsService {
     const byEmail = rows.find((row) => keys.email && contactKeys(row).email === keys.email);
     const match = byEmail ?? rows[0];
     return match ? { id: match.id, name: match.name, matchedOn: byEmail ? ('email' as const) : ('phone' as const) } : null;
+  }
+
+  async findExistingContact(db: DbOrTx, contact: Contact) {
+    return this.findDuplicate(db, contact);
+  }
+
+  /**
+   * The client holding this phone and the client holding this email, looked up
+   * separately (same keys as the unique indexes), so a caller can tell when
+   * they are two different people.
+   */
+  async findContactMatches(db: DbOrTx, contact: Contact) {
+    const keys = contactKeys(contact);
+    const lookup = async (key: SQL, value: string | null) => {
+      if (!value) return null;
+      const [row] = await db
+        .select({ id: clients.id, name: clients.name })
+        .from(clients)
+        .where(sql`${key} = ${value}`)
+        .orderBy(clients.id)
+        .limit(1);
+      return row ?? null;
+    };
+    const [byPhone, byEmail] = await Promise.all([lookup(phoneKey, keys.phone), lookup(emailKey, keys.email)]);
+    return { byPhone, byEmail };
+  }
+
+  async canUserViewClient(db: DbOrTx, id: number, user: ClientAccessActor) {
+    const [row] = await db
+      .select({ id: clients.id })
+      .from(clients)
+      .where(and(eq(clients.id, id), clientVisibilityCondition(user)))
+      .limit(1);
+    return Boolean(row);
   }
 
   private throwDuplicate({ name, matchedOn }: { name: string; matchedOn: 'email' | 'phone' }): never {
@@ -216,8 +254,12 @@ export class ClientsService {
   }
 
   /** Everything that happened to one client, latest first. */
-  async history(id: number, page = 1) {
-    const [existing] = await this.db.select({ id: clients.id }).from(clients).where(eq(clients.id, id)).limit(1);
+  async history(id: number, user: ClientAccessActor, page = 1) {
+    const [existing] = await this.db
+      .select({ id: clients.id })
+      .from(clients)
+      .where(and(eq(clients.id, id), clientVisibilityCondition(user)))
+      .limit(1);
     if (!existing) throw new NotFoundException(`Client ${id} not found`);
     return this.historyPage(eq(clientActivityLog.clientId, id), page);
   }

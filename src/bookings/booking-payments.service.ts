@@ -4,7 +4,7 @@ import { and, eq, sql } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDb } from '../database.module';
 import { bookingPayments, bookings } from '../schema';
 import { StorageService } from '../storage/storage.service';
-import { bookingPermissions, isSuper, type BookingActor } from './booking-access';
+import { bookingAccess, bookingPermissions, canAccess, isSuper, type BookingActor } from './booking-access';
 import type { BookingActivityEntry } from './booking-activity';
 import { parsePlainDate, todayInBusinessZone } from './booking-dates';
 import { BookingsService } from './bookings.service';
@@ -53,14 +53,15 @@ export class BookingPaymentsService {
         status: bookings.status,
         createdBy: bookings.createdBy,
         assignedUserId: bookings.assignedUserId,
+        crmDealId: bookings.crmDealId,
       })
       .from(bookings)
       .where(eq(bookings.id, bookingId))
       .limit(1);
-    if (!booking) throw new NotFoundException(`Booking ${bookingId} not found.`);
+    if (!booking || !canAccess(user, booking)) throw new NotFoundException(`Booking ${bookingId} not found.`);
     if (booking.status === 'cancelled') throw new BadRequestException('Cancelled bookings cannot take payments.');
     if (!bookingPermissions(user, booking, 0).canRecordPayment) {
-      throw new ForbiddenException('Only the creator, the assigned staff or an admin can record payments.');
+      throw new ForbiddenException('Only the booking’s owner can record payments.');
     }
 
     let receiptKey: string | null = null;
@@ -74,7 +75,7 @@ export class BookingPaymentsService {
         const row = await this.bookingsService.lock(tx, bookingId);
         if (row.status === 'cancelled') throw new BadRequestException('Cancelled bookings cannot take payments.');
         if (!bookingPermissions(user, row, 0).canRecordPayment) {
-          throw new ForbiddenException('Only the creator, the assigned staff or an admin can record payments.');
+          throw new ForbiddenException('Only the booking’s owner can record payments.');
         }
 
         const [payment] = await tx
@@ -156,11 +157,13 @@ export class BookingPaymentsService {
     return details;
   }
 
-  async receiptUrl(paymentId: number): Promise<string> {
+  async receiptUrl(user: BookingActor, paymentId: number): Promise<string> {
+    // Only for a booking the caller may see; anything else looks missing.
     const [payment] = await this.db
       .select({ key: bookingPayments.receiptKey, name: bookingPayments.receiptName })
       .from(bookingPayments)
-      .where(eq(bookingPayments.id, paymentId))
+      .innerJoin(bookings, eq(bookings.id, bookingPayments.bookingId))
+      .where(and(eq(bookingPayments.id, paymentId), bookingAccess(user)))
       .limit(1);
     if (!payment?.key) throw new NotFoundException('Receipt not found.');
     return this.storage.signDownloadUrl(payment.key, payment.name ?? 'receipt');

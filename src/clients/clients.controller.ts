@@ -5,7 +5,7 @@ import { MenuAccess, MenuAccessGuard } from '../access/menu-access.guard';
 import { CreateClientDto } from './dto/create-client.dto';
 import { ClientsService } from './clients.service';
 
-type AuthedRequest = { user: { id: string } };
+type AuthedRequest = { user: { id: string; role: string } };
 
 @Controller('clients')
 @UseGuards(JwtGuard, MenuAccessGuard, RolesGuard)
@@ -15,6 +15,7 @@ export class ClientsController {
 
   @Get()
   list(
+    @Req() req: AuthedRequest,
     @Query('search') search?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
@@ -29,7 +30,7 @@ export class ClientsController {
       page: Number(page),
       pageSize: Number(limit),
       importId: parsedImportId,
-    });
+    }, req.user);
   }
 
   @Delete('bulk')
@@ -61,8 +62,8 @@ export class ClientsController {
 
   /** Thread history for one client (who added/edited, when, source). */
   @Get(':id/history')
-  history(@Param('id', ParseIntPipe) id: number, @Query('page') page: number) {
-    return this.clients.history(id, page ?? 1);
+  history(@Req() req: AuthedRequest, @Param('id', ParseIntPipe) id: number, @Query('page') page: number) {
+    return this.clients.history(id, req.user, page ?? 1);
   }
 
   @Patch(':id')

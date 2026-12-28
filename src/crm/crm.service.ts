@@ -7,7 +7,7 @@ import {
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, exists, ilike, inArray, ne, notInArray, or, sql } from 'drizzle-orm';
 import { DRIZZLE, DrizzleDb } from '../database.module';
 import {
   access,
@@ -19,6 +19,7 @@ import {
   crmPipelineUsers,
   users,
 } from '../schema';
+import { followDealOwners } from '../bookings/booking-deal-owner';
 import { logClientActivities } from '../clients/client-activity';
 import {
   canAddDeals,
@@ -29,6 +30,7 @@ import {
   isSuperRole,
 } from './crm-access';
 import { CreateCrmPipelineDto } from './dto/create-pipeline.dto';
+import { PipelineUserOptionsQueryDto } from './dto/pipeline-user-options.dto';
 import { isUniqueViolation } from './db-errors';
 import type { CrmTx } from './crm-assignment.service';
 import { logPipelineActivity } from './pipeline-activity';
@@ -189,7 +191,8 @@ export class CrmService {
         // The access list is the managers' business, and so are other people's deals.
         canManage ? (accessByPipeline.get(pipeline.id) ?? []).map((row) => row.userId) : [],
         canManage,
-        (canManage ? counts?.count : counts?.ownCount) ?? 0,
+        // Board totals count only the deals the person sees (all for super roles).
+        (isSuperRole(user.role) ? counts?.count : counts?.ownCount) ?? 0,
       );
     });
   }
@@ -324,6 +327,54 @@ export class CrmService {
       .innerJoin(users, eq(users.id, crmPipelineUsers.userId))
       .where(eq(crmPipelineUsers.pipelineId, pipeline.id))
       .orderBy(asc(users.username));
+  }
+
+  /**
+   * One page of the Assign users list: the pipeline's members (any status)
+   * plus active users with CRM access, members first, then by username.
+   * Super roles are left out; they see every pipeline already.
+   */
+  async listPipelineUserOptions(pipelineId: number, query: PipelineUserOptionsQueryDto, user: CrmUser) {
+    const pipeline = await this.getManageablePipeline(pipelineId, user);
+    const offset = query.offset ?? 0;
+    const limit = query.limit ?? 50;
+
+    const isMember = exists(
+      this.db
+        .select({ one: sql`1` })
+        .from(crmPipelineUsers)
+        .where(and(eq(crmPipelineUsers.pipelineId, pipeline.id), eq(crmPipelineUsers.userId, users.id))),
+    );
+    const hasCrm = exists(
+      this.db
+        .select({ one: sql`1` })
+        .from(access)
+        .where(and(eq(access.userId, users.id), eq(access.code, 'menu:crm'), eq(access.allowed, true))),
+    );
+    const pattern = query.q ? `%${query.q.replace(/[\\%_]/g, '\\$&')}%` : null;
+    const where = and(
+      notInArray(users.role, ['superadmin', 'superuser']),
+      or(isMember, and(eq(users.status, 'active'), hasCrm)),
+      pattern ? or(ilike(users.username, pattern), ilike(users.email, pattern)) : undefined,
+    );
+
+    const [rows, [{ total }]] = await Promise.all([
+      this.db
+        .select({
+          id: users.id,
+          username: users.username,
+          role: users.role,
+          status: users.status,
+          isMember: sql<boolean>`${isMember}`,
+        })
+        .from(users)
+        .where(where)
+        .orderBy(desc(isMember), asc(users.username), asc(users.id))
+        .limit(limit)
+        .offset(offset),
+      this.db.select({ total: sql<number>`count(*)::int` }).from(users).where(where),
+    ]);
+    return { items: rows, total, hasMore: offset + rows.length < total };
   }
 
   /**
@@ -487,6 +538,7 @@ export class CrmService {
           .where(and(eq(crmDeals.pipelineId, pipeline.id), inArray(crmDeals.assignedUserId, plan.removedIds)))
           .returning({ id: crmDeals.id });
         unassignedCount = cleared.length;
+        await followDealOwners(tx, cleared.map(({ id }) => id), user.id, 'user_removed_from_pipeline');
 
         if (locked.method === 'single_user' && locked.singleUserId && plan.removedIds.includes(locked.singleUserId)) {
           await tx

@@ -11,8 +11,11 @@ import { alias } from 'drizzle-orm/pg-core';
 import { AccessService } from '../access/access.service';
 import { logClientActivity } from '../clients/client-activity';
 import { ClientsService } from '../clients/clients.service';
-import type { CrmUser } from '../crm/crm-access';
+import { clientVisibilityCondition } from '../clients/client-visibility';
+import { canAddDeals, type CrmUser } from '../crm/crm-access';
 import { CrmService } from '../crm/crm.service';
+import { CrmDealsService } from '../crm/crm-deals.service';
+import type { CreateCrmDealDto } from '../crm/dto/create-deal.dto';
 import { DRIZZLE, DrizzleDb } from '../database.module';
 import {
   bookingActivityLog,
@@ -21,6 +24,7 @@ import {
   calendarEvents,
   clients,
   crmDeals,
+  crmPipelineStages,
   images,
   crmPipelines,
   resorts,
@@ -31,13 +35,15 @@ import {
   type BookingTripType,
   type NewBookingRow,
 } from '../schema';
-import { bookingPermissions, canWorkOn, isSuper, type BookingActor } from './booking-access';
+import { bookingAccess, bookingPermissions, canAccess, isSuper, type BookingActor } from './booking-access';
 import { logBookingActivities, type BookingActivityEntry, type DbOrTx } from './booking-activity';
 import { BookingCalendarService, type CalendarSyncReason } from './booking-calendar.service';
 import { BOOKINGS_TIMEZONE, businessYear, nightsBetween, parsePlainDate } from './booking-dates';
 import { BookingClientDto } from './dto/booking-client.dto';
 import {
   AssignBookingDto,
+  BookingClientContactQuery,
+  BookingDealsLookupQuery,
   BookingHistoryQuery,
   BookingStatusDto,
   ListBookingsQuery,
@@ -84,6 +90,7 @@ export class BookingsService {
     private readonly access: AccessService,
     private readonly calendar: BookingCalendarService,
     private readonly crm: CrmService,
+    private readonly crmDeals: CrmDealsService,
     private readonly storage: StorageService,
   ) {}
 
@@ -117,6 +124,8 @@ export class BookingsService {
     // Bookings whose travel overlaps the range.
     if (query.travelFrom) conditions.push(sql`${bookings.travelEnd} >= ${query.travelFrom}`);
     if (query.travelTo) conditions.push(sql`${bookings.travelStart} <= ${query.travelTo}`);
+    const access = bookingAccess(user);
+    if (access) conditions.push(access);
     const where = conditions.length ? and(...conditions) : undefined;
 
     const order =
@@ -152,6 +161,7 @@ export class BookingsService {
           clientEmail: clients.email,
           assignedUserId: bookings.assignedUserId,
           assignedUsername: assignee.username,
+          crmDealId: bookings.crmDealId,
         })
         .from(bookings)
         .innerJoin(clients, eq(clients.id, bookings.clientId))
@@ -265,7 +275,8 @@ export class BookingsService {
       .leftJoin(canceller, eq(canceller.id, bookings.cancelledBy))
       .where(eq(bookings.id, id))
       .limit(1);
-    if (!row) throw new NotFoundException(`Booking ${id} not found.`);
+    // Outside the caller's access looks exactly like a missing booking.
+    if (!row || !canAccess(user, row.booking)) throw new NotFoundException(`Booking ${id} not found.`);
     const b = row.booking;
 
     const recorder = alias(users, 'recorder');
@@ -351,8 +362,8 @@ export class BookingsService {
     };
   }
 
-  async history(id: number, query: BookingHistoryQuery) {
-    await this.assertExists(id);
+  async history(user: BookingActor, id: number, query: BookingHistoryQuery) {
+    await this.assertVisible(user, id);
     const page = query.page ?? 1;
     const conditions = [eq(bookingActivityLog.bookingId, id)];
     if (query.filter === 'payments') {
@@ -399,11 +410,9 @@ export class BookingsService {
   async addRemark(user: BookingActor, id: number, remark: string) {
     await this.db.transaction(async (tx) => {
       const row = await this.lock(tx, id);
+      if (!canAccess(user, row)) throw new NotFoundException(`Booking ${id} not found.`);
       if (row.status === 'cancelled') {
         throw new BadRequestException('Cancelled bookings cannot be changed.');
-      }
-      if (!canWorkOn(user, row)) {
-        throw new ForbiddenException('Only the creator, the assigned staff or an admin can update this booking.');
       }
       await logBookingActivities(tx, [{
         bookingId: id,
@@ -448,14 +457,147 @@ export class BookingsService {
       .limit(query.limit ?? LOOKUP_LIMIT);
   }
 
-  async lookupClients(query: LookupQuery) {
+  async lookupClients(user: BookingActor, query: LookupQuery) {
+    if (!(await this.access.hasMenuAccess(user.id, 'menu:clients'))) {
+      throw new ForbiddenException('You need Clients menu access to search existing clients.');
+    }
     const term = query.q ? likeTerm(query.q) : null;
     return this.db
       .select({ id: clients.id, name: clients.name, phone: clients.phoneNumber, email: clients.email })
       .from(clients)
-      .where(term ? or(ilike(clients.name, term), ilike(clients.phoneNumber, term), ilike(clients.email, term)) : undefined)
+      .where(
+        and(
+          term ? or(ilike(clients.name, term), ilike(clients.phoneNumber, term), ilike(clients.email, term)) : undefined,
+          clientVisibilityCondition(user),
+        ),
+      )
       .orderBy(desc(clients.createdAt), desc(clients.id))
       .limit(query.limit ?? LOOKUP_LIMIT);
+  }
+
+  async lookupPipelines(user: BookingActor) {
+    const pipelines = await this.crm.listPipelines(user as CrmUser);
+    return pipelines.map((pipeline) => ({
+      id: pipeline.id,
+      name: pipeline.name,
+      canManage: pipeline.canManage,
+      canAddDeals: pipeline.canAddDeals,
+      stages: pipeline.stages.map(({ id, name, position }) => ({ id, name, position })),
+    }));
+  }
+
+  async lookupDeals(user: BookingActor, query: BookingDealsLookupQuery) {
+    await this.crm.getVisiblePipeline(query.pipelineId, user as CrmUser);
+    const term = query.q ? likeTerm(query.q) : null;
+    const rows = await this.db
+      .select({
+        id: crmDeals.id,
+        pipelineId: crmDeals.pipelineId,
+        stageId: crmDeals.stageId,
+        stageName: crmPipelineStages.name,
+        assignedUserId: crmDeals.assignedUserId,
+        clientId: clients.id,
+        clientName: clients.name,
+        clientPhone: clients.phoneNumber,
+        clientEmail: clients.email,
+      })
+      .from(crmDeals)
+      .innerJoin(clients, eq(clients.id, crmDeals.clientId))
+      .innerJoin(crmPipelineStages, eq(crmPipelineStages.id, crmDeals.stageId))
+      .where(
+        and(
+          eq(crmDeals.pipelineId, query.pipelineId),
+          // Like the CRM board: only your own deals, unless superadmin/superuser.
+          isSuper(user) ? undefined : eq(crmDeals.assignedUserId, user.id),
+          term ? or(ilike(clients.name, term), ilike(clients.phoneNumber, term), ilike(clients.email, term)) : undefined,
+        ),
+      )
+      .orderBy(desc(crmDeals.createdAt), desc(crmDeals.id))
+      .limit(query.limit ?? LOOKUP_LIMIT);
+
+    return rows.map(({ clientId, clientName, clientPhone, clientEmail, ...deal }) => ({
+      ...deal,
+      client: { id: clientId, name: clientName, phoneNumber: clientPhone, email: clientEmail },
+    }));
+  }
+
+  /**
+   * Phone and email are matched separately. Two different clients → `split`;
+   * one client the caller can't see (or whose deal here isn't theirs) →
+   * `unavailable`, without details.
+   */
+  private async matchContact(db: DbOrTx, user: BookingActor, contact: { email: string | null; phoneNumber: string | null }) {
+    const { byPhone, byEmail } = await this.clientsService.findContactMatches(db, contact);
+    const visibleName = async (row: { id: number; name: string } | null) =>
+      row && (await this.clientsService.canUserViewClient(db, row.id, user)) ? row.name : null;
+    if (byPhone && byEmail && byPhone.id !== byEmail.id) {
+      return {
+        status: 'split' as const,
+        phoneClient: { name: await visibleName(byPhone) },
+        emailClient: { name: await visibleName(byEmail) },
+      };
+    }
+    const match = byPhone ?? byEmail;
+    if (!match) return { status: 'available' as const };
+    if (!(await this.clientsService.canUserViewClient(db, match.id, user))) return { status: 'unavailable' as const };
+    const matchedOn = byPhone && byEmail ? ('both' as const) : byPhone ? ('phone' as const) : ('email' as const);
+    return { status: 'matched' as const, client: match, matchedOn };
+  }
+
+  async lookupClientContact(user: BookingActor, query: BookingClientContactQuery) {
+    if (!(await this.access.hasMenuAccess(user.id, 'menu:clients'))) {
+      throw new ForbiddenException('You need Clients menu access to create or match clients.');
+    }
+    const { canManage, pipeline } = await this.crm.getVisiblePipeline(query.pipelineId, user as CrmUser);
+    if (!canAddDeals(canManage, pipeline)) {
+      throw new ForbiddenException('You do not have permission to create a deal in this pipeline.');
+    }
+    const result = await this.matchContact(this.db, user, {
+      phoneNumber: query.phoneNumber?.trim() || null,
+      email: query.email?.trim() || null,
+    });
+    if (result.status !== 'matched') return result;
+
+    const [dealRow] = await this.db
+      .select({
+        id: crmDeals.id,
+        pipelineId: crmDeals.pipelineId,
+        stageId: crmDeals.stageId,
+        stageName: crmPipelineStages.name,
+        assignedUserId: crmDeals.assignedUserId,
+        clientId: clients.id,
+        clientName: clients.name,
+        clientPhone: clients.phoneNumber,
+        clientEmail: clients.email,
+      })
+      .from(crmDeals)
+      .innerJoin(clients, eq(clients.id, crmDeals.clientId))
+      .innerJoin(crmPipelineStages, eq(crmPipelineStages.id, crmDeals.stageId))
+      .where(and(eq(crmDeals.clientId, result.client.id), eq(crmDeals.pipelineId, query.pipelineId)))
+      .limit(1);
+    if (dealRow && !isSuper(user) && dealRow.assignedUserId !== user.id) {
+      return { status: 'unavailable' as const };
+    }
+    return {
+      status: 'matched' as const,
+      matchedOn: result.matchedOn,
+      client: { id: result.client.id, name: result.client.name },
+      deal: dealRow
+        ? {
+            id: dealRow.id,
+            pipelineId: dealRow.pipelineId,
+            stageId: dealRow.stageId,
+            stageName: dealRow.stageName,
+            assignedUserId: dealRow.assignedUserId,
+            client: {
+              id: dealRow.clientId,
+              name: dealRow.clientName,
+              phoneNumber: dealRow.clientPhone,
+              email: dealRow.clientEmail,
+            },
+          }
+        : null,
+    };
   }
 
   /** Active users who can open Bookings (same rule as AccessService.hasMenuAccess). */
@@ -482,22 +624,145 @@ export class BookingsService {
   // ----------------------------------------------------------------- writes
 
   async create(user: BookingActor, dto: CreateBookingDto) {
-    if (dto.assignedUserId && !isSuper(user)) {
-      throw new ForbiddenException('Only a superadmin can assign bookings.');
-    }
     this.assertDates(dto.travelStart, dto.travelEnd);
     const nights = nightsBetween(dto.travelStart, dto.travelEnd);
-
-    const id = await this.db.transaction(async (tx) => {
-      const deal = dto.crmDealId ? await this.resolveDeal(tx, dto.crmDealId, user) : null;
-      if (deal && (dto.client.mode !== 'existing' || dto.client.clientId !== deal.clientId)) {
-        throw new BadRequestException('A booking made from a CRM deal must be for the deal’s client.');
+    let newClientPipeline: { canManage: boolean; name: string } | null = null;
+    if (!dto.crmDealId) {
+      if (!dto.pipelineId || dto.client?.mode !== 'new') {
+        throw new BadRequestException('Choose a pipeline and create a new client or select an existing CRM deal.');
       }
-      const client = await this.resolveClient(tx, dto.client, user);
+      if (!(await this.access.hasMenuAccess(user.id, 'menu:clients'))) {
+        throw new ForbiddenException('You need Clients menu access to create a client.');
+      }
+      if (!dto.client.name?.trim()) throw new BadRequestException('Enter the new client’s name.');
+      if ((dto.client.phoneNumber?.replace(/\D/g, '') ?? '').length < 7) {
+        throw new BadRequestException('Enter a valid phone number for the new client.');
+      }
+      const pipelineAccess = await this.crm.getVisiblePipeline(dto.pipelineId, user as CrmUser);
+      newClientPipeline = { canManage: pipelineAccess.canManage, name: pipelineAccess.pipeline.name };
+    }
+
+    const result = await this.db.transaction(async (tx) => {
+      let deal: Awaited<ReturnType<BookingsService['resolveDeal']>> | null = null;
+      let client: { id: number; name: string; created: boolean };
+      if (dto.crmDealId) {
+        deal = await this.resolveDeal(tx, dto.crmDealId, user);
+        if (dto.pipelineId !== deal.pipelineId) {
+          throw new BadRequestException('The selected pipeline does not match the CRM deal.');
+        }
+        if (dto.client && (dto.client.mode !== 'existing' || dto.client.clientId !== deal.clientId)) {
+          throw new BadRequestException('A booking made from a CRM deal must be for the deal’s client.');
+        }
+        const [dealClient] = await tx
+          .select({ id: clients.id, name: clients.name })
+          .from(clients)
+          .where(eq(clients.id, deal.clientId))
+          .limit(1);
+        if (!dealClient) throw new NotFoundException('The CRM deal’s client no longer exists.');
+        client = { ...dealClient, created: false };
+      } else {
+        const clientDto = dto.client!;
+        const selectedPipelineId = dto.pipelineId;
+        if (!selectedPipelineId) throw new BadRequestException('Choose a pipeline.');
+        const clientInput = this.clientsService.normalizeClientInput({
+          name: clientDto.name ?? '',
+          email: clientDto.email,
+          phoneNumber: clientDto.phoneNumber,
+          customFields: clientDto.customFields,
+        });
+        const crmClientInput = {
+          name: clientInput.name,
+          email: clientInput.email ?? undefined,
+          phoneNumber: clientInput.phoneNumber ?? undefined,
+          customFields: clientInput.customFields,
+        };
+        const createClientDeal = async (): Promise<{
+          deal: NonNullable<Awaited<ReturnType<BookingsService['resolveDeal']>>>;
+          client: { id: number; name: string; created: boolean };
+        }> => {
+          const createdDeal = await this.crmDeals.createDealWithClientInTransaction(
+            tx,
+            selectedPipelineId,
+            { client: crmClientInput },
+            user as CrmUser,
+            Boolean(newClientPipeline?.canManage),
+          );
+          return {
+            deal: {
+              id: createdDeal.id,
+              clientId: createdDeal.client.id,
+              pipelineId: createdDeal.pipelineId,
+              assignedUserId: createdDeal.assignedUserId,
+              pipelineName: newClientPipeline?.name ?? '',
+            },
+            client: {
+              id: createdDeal.client.id,
+              name: createdDeal.client.name,
+              created: !createdDeal.existingClient,
+            },
+          };
+        };
+        // Re-check what the form showed: the contact must still resolve to the same client.
+        const match = await this.matchContact(tx, user, {
+          phoneNumber: clientInput.phoneNumber,
+          email: clientInput.email,
+        });
+        if (match.status === 'split') {
+          throw new ConflictException({
+            statusCode: 409,
+            code: 'CONTACT_SPLIT',
+            message: 'This phone number and email belong to two different clients. Correct one of them.',
+          });
+        }
+        if (match.status === 'unavailable') {
+          throw new ConflictException('This phone number or email is linked to a client you cannot access.');
+        }
+        const matchedClient = match.status === 'matched' ? match.client : null;
+        if ((matchedClient?.id ?? null) !== (clientDto.matchedClientId ?? null)) {
+          throw new ConflictException({
+            statusCode: 409,
+            code: 'CLIENT_MATCH_CHANGED',
+            message: matchedClient
+              ? `This contact belongs to ${matchedClient.name}. Check the client and try again.`
+              : 'The matched client no longer applies. Check the client and try again.',
+          });
+        }
+
+        if (matchedClient) {
+          const [existingDeal] = await tx
+            .select({ id: crmDeals.id, assignedUserId: crmDeals.assignedUserId })
+            .from(crmDeals)
+            .where(and(eq(crmDeals.clientId, matchedClient.id), eq(crmDeals.pipelineId, selectedPipelineId)))
+            .limit(1);
+          if (existingDeal && !isSuper(user) && existingDeal.assignedUserId !== user.id) {
+            throw new ConflictException('This client already has a deal in the selected pipeline that is not available to you.');
+          }
+          if (existingDeal) {
+            deal = await this.resolveDeal(tx, existingDeal.id, user);
+            client = { id: matchedClient.id, name: matchedClient.name, created: false };
+          } else {
+            const created = await createClientDeal();
+            deal = created.deal;
+            client = created.client;
+          }
+        } else {
+          const created = await createClientDeal();
+          deal = created.deal;
+          client = created.client;
+        }
+      }
       const trip = await this.resolveTrip(tx, dto.tripType, dto.resortId, dto.packageId);
       const { totalAmount, totalOverridden } = this.totalFor(trip, nights, dto.totalAmount);
+      // The booking belongs to the deal's owner and follows it (booking-deal-owner.ts).
       let assignee: { id: string; username: string } | null = null;
-      if (dto.assignedUserId) assignee = await this.assertAssignable(tx, dto.assignedUserId);
+      if (deal?.assignedUserId) {
+        const [owner] = await tx
+          .select({ id: users.id, username: users.username })
+          .from(users)
+          .where(eq(users.id, deal.assignedUserId))
+          .limit(1);
+        assignee = owner ?? null;
+      }
 
       const now = new Date();
       const [created] = await tx
@@ -552,29 +817,43 @@ export class BookingsService {
           bookingId: created.id,
           actorId: user.id,
           action: 'assigned',
-          meta: { fromUserId: null, fromUsername: null, toUserId: assignee.id, toUsername: assignee.username },
-        });
-      }
-      await logBookingActivities(tx, entries);
-      if (deal) {
-        // Shows in the deal's History and the client's History.
-        await logClientActivity(tx, {
-          clientId: client.id,
-          dealId: deal.id,
-          actorId: user.id,
-          action: 'booking_created',
           meta: {
-            bookingId: created.id,
-            bookingNumber: created.bookingNumber,
-            tripTitle: created.tripTitle,
-            pipelineId: deal.pipelineId,
-            pipelineName: deal.pipelineName,
+            fromUserId: null,
+            fromUsername: null,
+            toUserId: assignee.id,
+            toUsername: assignee.username,
+            reason: 'deal_owner',
+            dealId: deal?.id ?? null,
           },
         });
       }
-      return created.id;
+      await logBookingActivities(tx, entries);
+      await logClientActivity(tx, {
+        clientId: client.id,
+        dealId: deal?.id ?? null,
+        actorId: user.id,
+        action: 'booking_created',
+        meta: {
+          bookingId: created.id,
+          bookingNumber: created.bookingNumber,
+          tripTitle: created.tripTitle,
+          pipelineId: deal?.pipelineId ?? dto.pipelineId,
+          pipelineName: deal?.pipelineName ?? null,
+        },
+      });
+      return { created, assignee };
     });
-    return this.findOne(user, id);
+    const { created, assignee } = result;
+    // A new deal can go to someone else under the pipeline's rule; the booking goes with it.
+    if (!canAccess(user, created)) {
+      return {
+        id: created.id,
+        bookingNumber: created.bookingNumber,
+        assignedUser: assignee,
+        accessible: false as const,
+      };
+    }
+    return { ...(await this.findOne(user, created.id)), accessible: true as const };
   }
 
   async update(user: BookingActor, id: number, dto: UpdateBookingDto) {
@@ -735,6 +1014,9 @@ export class BookingsService {
     if (!isSuper(user)) throw new ForbiddenException('Only a superadmin can assign bookings.');
     await this.db.transaction(async (tx) => {
       const row = await this.lockOpen(tx, id, dto.version);
+      if (row.crmDealId !== null) {
+        throw new BadRequestException('This booking follows its CRM deal’s owner. Reassign the deal in CRM instead.');
+      }
       const targetId = dto.assignedUserId ?? null;
       if (targetId === row.assignedUserId) return;
       const target = targetId ? await this.assertAssignable(tx, targetId) : null;
@@ -768,6 +1050,7 @@ export class BookingsService {
   async remove(user: BookingActor, id: number, version: number) {
     return this.db.transaction(async (tx) => {
       const row = await this.lock(tx, id);
+      if (!canAccess(user, row)) throw new NotFoundException(`Booking ${id} not found.`);
       if (row.version !== version) this.versionConflict();
       const [{ count }] = await tx
         .select({ count: sql<number>`count(*)::int` })
@@ -827,8 +1110,12 @@ export class BookingsService {
 
   // ---------------------------------------------------------------- helpers
 
-  private async assertExists(id: number) {
-    const [row] = await this.db.select({ id: bookings.id }).from(bookings).where(eq(bookings.id, id)).limit(1);
+  private async assertVisible(user: BookingActor, id: number) {
+    const [row] = await this.db
+      .select({ id: bookings.id })
+      .from(bookings)
+      .where(and(eq(bookings.id, id), bookingAccess(user)))
+      .limit(1);
     if (!row) throw new NotFoundException(`Booking ${id} not found.`);
   }
 
@@ -848,12 +1135,12 @@ export class BookingsService {
     return row;
   }
 
-  /** Lock + version + not cancelled + creator / assignee / admin / super. */
+  /** Lock + access (404) + version + not cancelled. */
   private async lockForWork(tx: Tx, id: number, user: BookingActor, version: number) {
-    const row = await this.lockOpen(tx, id, version);
-    if (!canWorkOn(user, row)) {
-      throw new ForbiddenException('Only the creator, the assigned staff or an admin can change this booking.');
-    }
+    const row = await this.lock(tx, id);
+    if (!canAccess(user, row)) throw new NotFoundException(`Booking ${id} not found.`);
+    if (row.version !== version) this.versionConflict();
+    if (row.status === 'cancelled') throw new BadRequestException('Cancelled bookings cannot be changed.');
     return row;
   }
 
@@ -890,13 +1177,12 @@ export class BookingsService {
       .limit(1);
     const missing = new NotFoundException('That CRM deal no longer exists or isn’t available to you.');
     if (!deal) throw missing;
-    const { canManage } = await this.crm
-      .getVisiblePipeline(deal.pipelineId, user as CrmUser)
-      .catch((error: unknown) => {
-        if (error instanceof NotFoundException) throw missing;
-        throw error;
-      });
-    if (!canManage && deal.assignedUserId !== user.id) throw missing;
+    await this.crm.getVisiblePipeline(deal.pipelineId, user as CrmUser).catch((error: unknown) => {
+      if (error instanceof NotFoundException) throw missing;
+      throw error;
+    });
+    // Only your own deals, unless superadmin/superuser (same as the CRM board).
+    if (!isSuper(user) && deal.assignedUserId !== user.id) throw missing;
     return deal;
   }
 
@@ -912,10 +1198,16 @@ export class BookingsService {
         .from(clients)
         .where(eq(clients.id, dto.clientId))
         .limit(1);
-      if (!client) throw new BadRequestException('That client no longer exists. Choose another one.');
+      if (!client || !(await this.clientsService.canUserViewClient(tx, client.id, user))) {
+        throw new BadRequestException('That client is not available to you. Choose another one.');
+      }
       return { ...client, created: false };
     }
 
+    if (!(await this.access.hasMenuAccess(user.id, 'menu:clients'))) {
+      throw new ForbiddenException('You need Clients menu access to create a client.');
+    }
+    if (!dto.name?.trim()) throw new BadRequestException('Enter the new client’s name.');
     const input = this.clientsService.normalizeClientInput({
       name: dto.name ?? '',
       email: dto.email,
@@ -924,6 +1216,9 @@ export class BookingsService {
     });
     const result = await this.clientsService.findOrCreate(tx, input, user.id);
     if (!result.created) {
+      if (!(await this.clientsService.canUserViewClient(tx, result.id, user))) {
+        throw new ConflictException('This contact is linked to a client you cannot access.');
+      }
       throw new ConflictException({
         statusCode: 409,
         code: 'CLIENT_EXISTS',

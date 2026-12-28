@@ -165,3 +165,31 @@ export class LookupQuery {
   @Max(20)
   limit?: number;
 }
+
+export class BookingDealsLookupQuery extends LookupQuery {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  pipelineId!: number;
+}
+
+/** New-client check in the booking form: phone and/or email. */
+export class BookingClientContactQuery {
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  pipelineId!: number;
+
+  @Transform(trimOrUndefined)
+  @IsOptional()
+  @IsString()
+  @MinLength(7)
+  @MaxLength(40)
+  phoneNumber?: string;
+
+  @Transform(trimOrUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(320)
+  email?: string;
+}

@@ -45,6 +45,8 @@ _Split out of [`crm-plan.md`](crm-plan.md) on 2026-11-15. This file is the singl
 - D1.10 — **No locks.** The rule can change at any time; several sources may coexist in one pipeline (each card shows only its own). _(A "one bulk rule at a time" lock was built and removed on 2026-11-14 — see history.)_
 - D1.11 — Saving the rule and every tool and the overview are for **pipeline managers only** — super roles and admins on the pipeline (`403`; `404` when the pipeline is hidden).
 - D1.12 — **Future (not built):** a pipeline filter such as *"Do not assign deals to admins"*. Undecided.
+- D1.14 — (2026-12-29) **Bookings follow the deal's owner.** Every tool here (Share, Give, Unassign, Revert), the deal drawer's owner change, removing a member in Access users, Transfer › Move and deactivating/deleting a user move that deal's bookings to the new owner (or leave them unassigned) in the same transaction, with an `assigned` entry in the booking's History and its calendar event following. Code: `followDealOwners` in `src/bookings/booking-deal-owner.ts`.
+- D1.15 — (2026-12-29) The Access users tab is a checklist: members checked, then everyone with CRM access, searched and paged on the server (50, **Load more**), via `GET /crm/pipelines/:id/users/options`. Save enables only after a change. Admins see only their own deals on the board (crm-plan.md D1c.8); these tools still act on the whole pipeline.
 - D1.13 — WI-1 itself writes no logs. A history of every drawer action is **WI-1b** (pipeline assignment history, `crm-plan.md`); client/deal logs are WI-4.
 
 **Open questions that affect assignment** (tracked in `crm-plan.md` Part 5): **Q15** and **Q16** were decided on 2026-12-12; only losing CRM menu access is still open.

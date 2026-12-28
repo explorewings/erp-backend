@@ -51,7 +51,7 @@ clients (canonical identity)
 |---|---|---|
 | See pipelines | superadmin/superuser: all. Others: created-by-me or in `crm_pipeline_users` | `CrmService.getVisiblePipeline`; invisible pipeline → `404` (existence never leaks) |
 | **Pipeline manager** | superadmin/superuser (any pipeline) · **admins on the pipeline** (creator or access list) · staff never, even for a pipeline they created | `canManagePipeline` in `crm-access.ts` is the single check; the API returns it as `canManage` per pipeline |
-| Deals (see / move / remove / history) | managers: every deal. Everyone else: only deals **assigned to them** | a hidden deal → `404`, exactly like a missing one |
+| Deals (see / move / remove / history / transfer selection / booking lookups) | superadmin/superuser: every deal. Everyone else, **admins included**: only deals **assigned to them** (since 2026-12-29, matching Infynix OS R10) | a hidden deal → `404`, exactly like a missing one. Admins' pipeline-wide reach is in the Actions tools (Assign users, Deal assign, pipeline history), not the board |
 | Add deals | managers: under any rule. Everyone else: only under the **Creator** rule | `canAddDeals` per pipeline; otherwise `403` |
 | Deal owner eligibility | active user **and** CRM menu access **and** pipeline member (or the pipeline creator) **and not a super role** | `CrmAssignmentService.eligibleAssignees` (D1.8) |
 | Rename/delete a pipeline, its stages, deal owners | managers | visible-not-manageable → `403` |
@@ -102,7 +102,7 @@ Base controller: `erpnestbackend/src/crm/`. Guarded by `JwtGuard`, `MenuAccessGu
 
 | Method | Path | Service | Notes |
 |---|---|---|---|
-| GET | `/crm/pipelines` | `CrmService` | visible pipelines with `stages`, `canManage`, `canAddDeals`, `allowedUserIds` (empty for non-managers), `dealCount` (own deals only for non-managers) |
+| GET | `/crm/pipelines` | `CrmService` | visible pipelines with `stages`, `canManage`, `canAddDeals`, `allowedUserIds` (empty for non-managers), `dealCount` (own deals only for everyone but super roles) |
 | POST | `/crm/pipelines` | `CrmService` | `{ name, stages[], allowedUserIds? }` (templates exist only in the frontend wizard; there is no `template` field and the validation pipe strips unknown fields); trims, rejects blank name/no stages/duplicate stage names (any case)/unknown or inactive users (`400`); one transaction; unique violation → `409` |
 | PATCH | `/crm/pipelines/:id` | `CrmService` | rename `{ name }` |
 | DELETE | `/crm/pipelines/:id` | `CrmService` | deletes deals first, same transaction → `{ id, deletedDeals }` |
@@ -113,6 +113,7 @@ Base controller: `erpnestbackend/src/crm/`. Guarded by `JwtGuard`, `MenuAccessGu
 | POST | `/crm/pipelines/:id/assignments/distribute` | `CrmAssignmentService` | tool: `{ method, userId? }` assigns ≤ 100 unassigned deals; never touches the rule; managers only |
 | POST | `/crm/pipelines/:id/assignments/unassign` | `CrmAssignmentService` | tool: `{ source, userId? }` unassigns ≤ 100 deals of that source (optionally one owner); managers only |
 | GET | `/crm/pipelines/:id/users` | `CrmService` | members + user identity (`id`, `username`, `role`, `status`) |
+| GET | `/crm/pipelines/:id/users/options` | `CrmService` | the Access users checklist: members (any status) first, then active users with CRM access, by username; `?q=` (username/email) `&offset=&limit=` (default 50, max 100) → `{ items: [{ id, username, role, status, isMember }], total, hasMore }`; super roles left out — managers only |
 | POST | `/crm/pipelines/:id/users/preview` | `CrmService` | `{ userIds }` (the full desired list) → `{ added, removed: [{ userId, username, dealCount }], dealsToUnassign, singleUserRemoved }` — managers only |
 | PUT | `/crm/pipelines/:id/users` | `CrmService` | `{ userIds, confirmUnassign }` — replaces the member list in one transaction; creator always kept; removed users' deals are unassigned (`409` without `confirmUnassign`); removing the single-user target switches the rule to `manual` — managers only. The old single `POST` / `DELETE …/users/:userId` were removed on 2026-11-14 |
 | POST | `/crm/pipelines/:id/stages` | `CrmService` | `{ name }`; appended last |
@@ -351,7 +352,7 @@ A partial run appends "(stopped after N)".
 | Who | Board shows | Add deal | Stages · owners · rule and tools · access list · transfer |
 |---|---|---|---|
 | Superadmin / superuser | every deal | always | ✅ |
-| Admin on the pipeline | every deal | always | ✅ |
+| Admin on the pipeline | only deals **assigned to them** (since 2026-12-29) | always | ✅ (assignment tools work pipeline-wide) |
 | Staff on the pipeline | only deals **assigned to them** | only under the **Creator** rule | ❌ |
 
 ### Decisions
@@ -362,6 +363,8 @@ A partial run appends "(stopped after N)".
 - D1c.5 — Non-managers add only under Creator, on every add path (board, Clients → pipeline). Checked on the locked pipeline, because the rule can change while the form is open.
 - D1c.6 — Adding someone who is already in the pipeline says "This client is already in this pipeline." and reveals nothing about a hidden deal.
 - D1c.7 — Admins remain eligible owners (only super roles are excluded).
+- D1c.8 — (2026-12-29) Admins see only their own deals too, like Infynix OS: the board, search, opening a deal, transfer selection and the Bookings deal lookup. Managing stays with `canManage`; the Assign users / Deal assign tools still act on the whole pipeline. An admin changes the owner of someone else's deal through Deal assign, not the deal drawer.
+- D1c.9 — (2026-12-29) Bookings follow their deal: whenever a deal's owner changes (deal drawer, Share / Give / Unassign, removing a member, Transfer › Move, deactivating or deleting a user), its bookings move to the new owner in the same transaction, with History (`src/bookings/booking-deal-owner.ts`, [bookings-module.md](bookings-module.md)).
 
 ### Acceptance criteria
 - [ ] Superadmin and a pipeline admin see every deal, including unassigned ones, and can add under any rule.

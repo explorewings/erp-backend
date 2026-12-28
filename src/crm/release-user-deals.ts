@@ -1,4 +1,5 @@
 import { eq, inArray, or, sql } from 'drizzle-orm';
+import { followDealOwners } from '../bookings/booking-deal-owner';
 import { logClientActivities } from '../clients/client-activity';
 import { crmDeals, crmPipelines, crmPipelineUsers } from '../schema';
 import type { CrmTx } from './crm-assignment.service';
@@ -66,6 +67,7 @@ export async function releaseUserDeals(
     .update(crmDeals)
     .set({ assignedUserId: null, assignmentSource: null, updatedAt: new Date() })
     .where(eq(crmDeals.assignedUserId, user.id));
+  await followDealOwners(tx, deals.map((deal) => deal.id), actor.id, reason);
   const reset = await tx
     .update(crmPipelines)
     .set({ dealAssignmentMethod: 'manual', dealAssignmentUserId: null, updatedAt: new Date() })

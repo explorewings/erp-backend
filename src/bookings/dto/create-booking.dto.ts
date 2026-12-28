@@ -5,7 +5,6 @@ import {
   IsInt,
   IsOptional,
   IsString,
-  IsUUID,
   Matches,
   Max,
   MaxLength,
@@ -21,9 +20,24 @@ const trimOrUndefined = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() || undefined : value;
 
 export class CreateBookingDto {
+  /** Required when creating a client/deal together; must match `crmDealId` otherwise. */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  pipelineId?: number;
+
+  /** Existing accessible CRM deal; its client becomes the booking client. */
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  crmDealId?: number;
+
+  /** New client fields; creation also creates the CRM deal in `pipelineId`. */
+  @IsOptional()
   @ValidateNested()
   @Type(() => BookingClientDto)
-  client!: BookingClientDto;
+  client?: BookingClientDto;
 
   @IsIn(bookingTripTypes)
   tripType!: BookingTripType;
@@ -61,17 +75,6 @@ export class CreateBookingDto {
   @IsString()
   @MaxLength(4000)
   notes?: string;
-
-  /** Superadmin / superuser only. */
-  @IsOptional()
-  @IsUUID()
-  assignedUserId?: string;
-
-  /** The CRM deal this booking is created from; the client must be the deal's client. */
-  @IsOptional()
-  @IsInt()
-  @Min(1)
-  crmDealId?: number;
 
   /** Create directly as Confirmed. */
   @IsOptional()

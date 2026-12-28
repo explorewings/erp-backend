@@ -25,6 +25,8 @@ import { BookingsService } from './bookings.service';
 import {
   AssignBookingDto,
   AddBookingRemarkDto,
+  BookingClientContactQuery,
+  BookingDealsLookupQuery,
   BookingHistoryQuery,
   BookingStatusDto,
   CreatePaymentDto,
@@ -63,8 +65,23 @@ export class BookingsController {
   }
 
   @Get('lookups/clients')
-  lookupClients(@Query() query: LookupQuery) {
-    return this.bookings.lookupClients(query);
+  lookupClients(@Req() req: AuthedRequest, @Query() query: LookupQuery) {
+    return this.bookings.lookupClients(req.user, query);
+  }
+
+  @Get('lookups/pipelines')
+  lookupPipelines(@Req() req: AuthedRequest) {
+    return this.bookings.lookupPipelines(req.user);
+  }
+
+  @Get('lookups/deals')
+  lookupDeals(@Req() req: AuthedRequest, @Query() query: BookingDealsLookupQuery) {
+    return this.bookings.lookupDeals(req.user, query);
+  }
+
+  @Get('lookups/client-contact')
+  lookupClientContact(@Req() req: AuthedRequest, @Query() query: BookingClientContactQuery) {
+    return this.bookings.lookupClientContact(req.user, query);
   }
 
   @Get('lookups/staff')
@@ -75,8 +92,8 @@ export class BookingsController {
 
   /** A short-lived signed download link for a payment's receipt. */
   @Get('receipts/:paymentId')
-  async receipt(@Param('paymentId', ParseIntPipe) paymentId: number) {
-    return { url: await this.payments.receiptUrl(paymentId) };
+  async receipt(@Req() req: AuthedRequest, @Param('paymentId', ParseIntPipe) paymentId: number) {
+    return { url: await this.payments.receiptUrl(req.user, paymentId) };
   }
 
   // --------------------------------------------------------------- bookings
@@ -102,8 +119,8 @@ export class BookingsController {
   }
 
   @Get(':id/history')
-  history(@Param('id', ParseIntPipe) id: number, @Query() query: BookingHistoryQuery) {
-    return this.bookings.history(id, query);
+  history(@Req() req: AuthedRequest, @Param('id', ParseIntPipe) id: number, @Query() query: BookingHistoryQuery) {
+    return this.bookings.history(req.user, id, query);
   }
 
   @Post(':id/remarks')

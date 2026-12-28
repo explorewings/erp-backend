@@ -56,7 +56,9 @@ The update endpoint accepts the full editable client payload, including `customF
 
 ### Access control
 
-All Clients routes are protected by `JwtGuard`, `RolesGuard`, and the explicit `menu:clients` grant. Listing is available to users with that grant. **Creating a client (`POST /clients`) is open to any signed-in user with Clients menu access** (this is what lets CRM Add-deal create the underlying client). Updating and deleting stay restricted: `PATCH`/`DELETE` require `superadmin` or `superuser`. The Clients page frontend still only *shows* create/manage actions to `superadmin`/`superuser` (`canCreate` in `clients.jsx`), so staff access to creation is only exposed through CRM today; API authorization remains the enforcement boundary for update/delete.
+All Clients routes are protected by `JwtGuard`, `RolesGuard`, and the explicit `menu:clients` grant. Listing is available to users with that grant.
+
+**Which clients someone sees** (`clientVisibilityCondition`, `src/clients/client-visibility.ts`): superadmin/superuser see every client. Everyone else, admins included, sees clients they **created**, clients with a CRM deal **assigned to them**, and clients with a booking **assigned to them**. It applies to the list, a client's History, the Bookings client lookup and the booking form's contact check. Since deals and bookings follow their owner, handing a deal to someone else hands its client over too (unless you created the client). **Creating a client (`POST /clients`) is open to any signed-in user with Clients menu access** (this is what lets CRM Add-deal create the underlying client). Updating and deleting stay restricted: `PATCH`/`DELETE` require `superadmin` or `superuser`. The Clients page frontend still only *shows* create/manage actions to `superadmin`/`superuser` (`canCreate` in `clients.jsx`), so staff access to creation is only exposed through CRM today; API authorization remains the enforcement boundary for update/delete.
 
 ## Backend API
 

@@ -8,6 +8,7 @@ import {
   Patch,
   Post,
   Put,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -16,6 +17,7 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { MenuAccess, MenuAccessGuard } from '../access/menu-access.guard';
 import { CreateCrmPipelineDto } from './dto/create-pipeline.dto';
 import { CreateCrmStageDto } from './dto/create-stage.dto';
+import { PipelineUserOptionsQueryDto } from './dto/pipeline-user-options.dto';
 import { PreviewCrmPipelineUsersDto, SaveCrmPipelineUsersDto } from './dto/save-pipeline-users.dto';
 import { RenameCrmPipelineDto } from './dto/rename-pipeline.dto';
 import { RenameCrmStageDto } from './dto/rename-stage.dto';
@@ -58,6 +60,19 @@ export class CrmController {
     @Param('pipelineId', ParseIntPipe) pipelineId: number,
   ) {
     return this.crm.listPipelineUsers(pipelineId, req.user);
+  }
+
+  /**
+   * People the Assign users list offers: current members plus active users
+   * with CRM access. Members first; `q` searches username and email.
+   */
+  @Get(':pipelineId/users/options')
+  listPipelineUserOptions(
+    @Req() req: AuthedRequest,
+    @Param('pipelineId', ParseIntPipe) pipelineId: number,
+    @Query() query: PipelineUserOptionsQueryDto,
+  ) {
+    return this.crm.listPipelineUserOptions(pipelineId, query, req.user);
   }
 
   /** What saving this member list would change (removed users' deal counts). */
